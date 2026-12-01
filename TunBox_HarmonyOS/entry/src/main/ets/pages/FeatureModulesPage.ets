@@ -48,7 +48,7 @@ struct FeatureModulesPage {
   }
 
   private openAdLogs(): void {
-    this.getUIContext().getRouter().pushUrl({ url: 'pages/AdLogsPage' })
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/AdLogsPage', params: { startAutoCapture: 'yes' } })
       .catch((): void => { this.notice = '无法打开广告日志，请重试。'; });
   }
 
@@ -530,7 +530,7 @@ struct FeatureModulesPage {
         this.Metric('sources', 'GitHub 来源')
       }.width('100%')
       Divider().color(TunBoxColors.cardBorder(this.themeRevision))
-      Button('广告采集 · 30 秒自动建模块').height(46).width('100%').fontSize(14).fontWeight(FontWeight.Medium)
+      Button('自动抓广告 · 30 秒').height(46).width('100%').fontSize(14).fontWeight(FontWeight.Medium)
         .enabled(!this.busy).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
         .onClick((): void => { this.openAdLogs(); })
       Row({ space: 8 }) {

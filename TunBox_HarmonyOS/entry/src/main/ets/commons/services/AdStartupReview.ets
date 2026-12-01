@@ -15,6 +15,18 @@ export class AdStartupCandidate {
 }
 
 export class AdStartupReview {
+  static appNameHint(rows: RouteLogRecord[]): string {
+    let unicomClient = false;
+    let unicomService = false;
+    for (const row of rows) {
+      if (row.interrupted || row.failed) { continue; }
+      const host = FeatureModules.destinationDomain(row.destination);
+      unicomClient = unicomClient || FeatureModules.matchesSuffix(host, '10010.com');
+      unicomService = unicomService || FeatureModules.matchesSuffix(host, 'chinaunicom.cn');
+    }
+    return unicomClient && unicomService ? '中国联通' : '';
+  }
+
   static usableSample(rows: RouteLogRecord[], app: string): boolean {
     return !rows.some((row: RouteLogRecord): boolean => row.interrupted)
       && rows.some((row: RouteLogRecord): boolean => !row.failed &&

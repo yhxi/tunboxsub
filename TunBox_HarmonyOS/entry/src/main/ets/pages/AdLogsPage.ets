@@ -111,6 +111,9 @@ struct AdLogsPage {
   @State private showLogDetails: boolean = false;
   @State private automaticModuleId: string = '';
   @State private automaticModuleSaved: boolean = false;
+  @State private automaticModuleEnabled: boolean = false;
+  @State private showTargetName: boolean = false;
+  @State private targetName: string = '';
   @State private automaticModuleDomains: string[] = [];
   @State private needsRetest: boolean = false;
   @State private retestId: string = '';
@@ -131,6 +134,10 @@ struct AdLogsPage {
   private manualCandidates: string[] = [];
   private openingSample: RouteLogRecord[] = [];
   private openingApp: string = '';
+  private startedFromEntry: boolean = false;
+  private usedHomeComparison: boolean = false;
+  private detectedApp: string = '';
+  private appNameHint: string = '';
   private readonly listener: () => void = (): void => this.scheduleRefresh();
 
   onPageShow(): void {
@@ -140,6 +147,10 @@ struct AdLogsPage {
     this.capture.addListener(this.listener);
     this.capture.refresh();
     this.refresh();
+    if (params?.['startAutoCapture'] === 'yes' && !this.startedFromEntry) {
+      this.startedFromEntry = true;
+      if (!this.capture.enabled() && !this.adBusy && !this.automaticModuleSaved) { this.toggle(true); }
+    }
     if (this.countdownTimer < 0) {
       this.countdownTimer = setInterval((): void => {
         if (this.quickCapture && this.recording) { this.secondsLeft = this.capture.remainingSeconds(); }
@@ -285,8 +296,10 @@ struct AdLogsPage {
       this.manualCandidates = [];
       this.automaticModuleId = '';
       this.automaticModuleSaved = false;
+      this.automaticModuleEnabled = false;
       this.automaticModuleDomains = [];
       this.needsRetest = false;
+      this.usedHomeComparison = false;
       this.retestResult = '';
       this.showLogDetails = !quick;
       this.adNotice = '';
@@ -338,7 +351,7 @@ struct AdLogsPage {
     this.moduleDomains = [];
     this.includeSubdomains = false;
     this.needsRetest = false;
-    if (this.manualQuick && candidates.length === 0 && this.capture.omittedCount(false) === 0) {
+    if (candidates.length === 0 && this.capture.omittedCount(false) === 0) {
       const scope = AdStartupReview.appScope(rows, this.selectedApp);
       const startup = AdStartupReview.shortlist(rows, scope);
       for (const item of startup) { candidates.push(item.domain); }
@@ -364,7 +377,7 @@ struct AdLogsPage {
         this.openingSample = rows;
         this.openingApp = scope;
         this.awaitingHomeSample = true;
-        this.adNotice = '';
+        this.adNotice = '本次未筛出合适域名。可以重新采集，或在更多操作里补采首页。';
       } else {
         this.adNotice = all.size > 0 ? '开屏记录不完整。请等出现「采集中」再打开目标 App。'
           : '未记录到带域名的连接。素材可能已缓存，也可能未经过 VPN。';
@@ -372,7 +385,7 @@ struct AdLogsPage {
       return;
     }
     const app = candidateApps.size === 1 ? Array.from(candidateApps)[0].trim() : '';
-    this.createAutomaticDraft(candidates, app);
+    this.createAutomaticDraft(candidates, app, rows);
   }
 
   private finishHomeSample(rows: RouteLogRecord[]): void {
@@ -391,16 +404,17 @@ struct AdLogsPage {
     }
     this.awaitingHomeSample = false;
     this.needsRetest = true;
-    this.createAutomaticDraft(candidates, this.openingApp);
+    this.usedHomeComparison = true;
+    this.createAutomaticDraft(candidates, this.openingApp, this.openingSample);
     this.openingSample = [];
     this.openingApp = '';
   }
 
-  private createAutomaticDraft(candidates: string[], app: string): void {
+  private createAutomaticDraft(candidates: string[], app: string, rows: RouteLogRecord[]): void {
     const time = this.timeLabel(Date.now()).slice(0, 5);
-    const label = this.needsRetest ? '开屏待复测' : '广告采集';
-    this.automaticModuleTitle = (app.length > 0 ? app + ' ' + label : label)
-      .slice(0, FeatureModuleSetting.MAX_TITLE - 6) + ' ' + time;
+    this.detectedApp = app;
+    this.appNameHint = AdStartupReview.appNameHint(rows);
+    this.automaticModuleTitle = '开屏去广告 ' + time;
     this.automaticModuleId = FeatureModules.GENERATED_PREFIX + util.generateRandomUUID();
     this.automaticModuleDomains = candidates;
     this.saveAutomaticModule();
@@ -410,17 +424,23 @@ struct AdLogsPage {
     if (this.adBusy || this.automaticModuleSaved || this.automaticModuleDomains.length === 0) { return; }
     this.adBusy = true;
     const id = this.automaticModuleId;
-    const title = this.automaticModuleTitle;
     const rules = this.automaticModuleDomains.map((domain: string): FeatureModulePresetRule =>
       new FeatureModulePresetRule(domain, false, true));
     this.adNotice = '';
     try {
       await SettingsService.init(getContext(this) as Context);
+      const settings = await SettingsService.load();
+      const knownName = settings.appRoutingCustomApps?.find((app): boolean => app.bundleName === this.detectedApp)?.label ?? '';
+      const target = this.targetName.trim() || knownName.trim() || this.detectedApp.trim() || this.appNameHint;
+      if (target.length > 0) {
+        this.automaticModuleTitle = target.slice(0, FeatureModuleSetting.MAX_TITLE - 3) + '去广告';
+      }
       const details = new FeatureModuleSetting();
       details.origin = 'capture';
-      details.description = this.needsRetest ? `开屏与首页对照筛出 ${rules.length} 个候选域名，启用后可直接复测。`
-        : `30 秒广告采集自动识别的 ${rules.length} 条精确域名规则。`;
-      const saved = await RouteLogAdRules.create(id, title, [], rules, '', details);
+      details.description = this.usedHomeComparison ? `开屏与首页对照筛出 ${rules.length} 个候选域名。`
+        : this.needsRetest ? `按本次开屏前后的连接筛出 ${rules.length} 个候选域名。`
+          : `30 秒广告采集自动识别的 ${rules.length} 条精确域名规则。`;
+      const saved = await RouteLogAdRules.create(id, this.automaticModuleTitle, [], rules, '', details);
       if (!saved) {
         // Persist the same card when an earlier attempt changed memory but failed to flush.
         if ((await SettingsService.load()).featureModules[id] === undefined) {
@@ -443,11 +463,18 @@ struct AdLogsPage {
     this.getUIContext().getRouter().back();
   }
 
-  private async applyModuleAndRetest(): Promise<void> {
+  private startAutomaticRetest(): void {
     const id = this.automaticModuleId;
-    if (!this.automaticModuleSaved || !await this.setRetestModuleEnabled(id, true)) { return; }
+    if (!this.automaticModuleEnabled || this.adBusy || this.recording) { return; }
     this.retestId = id;
     this.toggle(true);
+  }
+
+  private async toggleAutomaticModule(): Promise<void> {
+    const enabled = !this.automaticModuleEnabled;
+    if (this.automaticModuleSaved && await this.setRetestModuleEnabled(this.automaticModuleId, enabled)) {
+      this.automaticModuleEnabled = enabled;
+    }
   }
 
   private async setRetestModuleEnabled(id: string, enabled: boolean): Promise<boolean> {
@@ -532,7 +559,8 @@ struct AdLogsPage {
 
   private statusText(): string {
     if (this.phase === 'open') { return this.recordingHomeSample ? '采集中 · 切回目标 APP 首页并浏览'
-      : '采集中 · 打开目标 APP，广告结束后可返回'; }
+      : this.retestId.length > 0 ? '正在复测 · 请打开目标 APP'
+        : '采集已就绪 · 打开目标 APP，广告结束后返回'; }
     if (!this.recording && this.capture.timedOut()) { return '已自动停止 · 本次记录已保留'; }
     if (this.phase === 'connecting') { return '正在连接日志流…'; }
     if (this.phase === 'waiting') { return '等待 VPN 连接'; }
@@ -905,6 +933,13 @@ struct AdLogsPage {
   @Builder
   LogMenu() {
     Menu() {
+      if (!this.recording && this.retestId.length === 0) {
+        MenuItem({ content: '手动采集' }).onClick((): void => this.toggle(true, true))
+        MenuItem({ content: '指定 APP 名称' }).onClick((): void => { this.showTargetName = !this.showTargetName; })
+        if (this.awaitingHomeSample) {
+          MenuItem({ content: '补采首页对照' }).onClick((): void => this.toggle(true, false, true))
+        }
+      }
       MenuItem({ content: this.recording ? '停止采集' : '开始 10 分钟采集' })
         .onClick((): void => this.toggle())
       MenuItem({ content: '清空日志' }).enabled(!this.adBusy && (this.hasRecords || this.marks.length > 0))
@@ -916,20 +951,19 @@ struct AdLogsPage {
   @Builder
   AutomaticModuleResult() {
     Column({ space: 8 }) {
-      Text(this.automaticModuleSaved ? (this.needsRetest ? '已自动创建待复测模块' : '已自动创建模块')
+      Text(this.automaticModuleSaved ? (this.automaticModuleEnabled ? '模块已启用' : '模块已生成')
         : this.adBusy ? '正在创建模块…' : '已筛出候选域名')
         .width('100%').fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       Text(this.automaticModuleTitle + ' · ' + this.automaticModuleDomains.length + ' 条规则')
         .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       if (this.automaticModuleSaved) {
-        Text(this.needsRetest ? '这些候选只在开屏样本中出现。启用后可直接复测。'
-          : '模块已保存，开启后可直接复测。').width('100%').fontSize(12)
-          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        Button(this.automaticModuleEnabled ? '停用模块' : '启用模块').height(44).width('100%').enabled(!this.adBusy)
+          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).onClick((): void => { this.toggleAutomaticModule(); })
         Row({ space: 8 }) {
-          Button('查看模块').height(40).layoutWeight(1).enabled(!this.adBusy)
-            .onClick((): void => this.showAutomaticModule())
-          Button('启用并复测').height(40).layoutWeight(1).enabled(!this.adBusy)
-            .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).onClick((): void => { this.applyModuleAndRetest(); })
+          Button('查看模块').height(36).layoutWeight(1).enabled(!this.adBusy).onClick((): void => this.showAutomaticModule())
+          if (this.automaticModuleEnabled) {
+            Button('复测拦截').height(36).layoutWeight(1).enabled(!this.adBusy).onClick((): void => this.startAutomaticRetest())
+          }
         }.width('100%')
       } else if (!this.adBusy) {
         Button('重试创建').width('100%').height(40).onClick((): void => { this.saveAutomaticModule(); })
@@ -1171,10 +1205,10 @@ struct AdLogsPage {
             Button(this.retestId.length > 0 ? (this.recording ? '完成复测' : '开始复测')
               : this.recordingHomeSample ? '完成对照'
               : this.recording ? (this.quickCapture ? (this.manualQuick ? '结束并选择' : '结束并分析') : '停止采集')
-              : this.awaitingHomeSample ? '采集首页' : '自动采集')
+              : '重新采集')
               .fontSize(12).height(38).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
               .enabled(!this.adBusy)
-              .onClick((): void => this.toggle(true, false, this.awaitingHomeSample))
+              .onClick((): void => this.toggle(true))
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ic_more')).width(18).height(18)
                 .fillColor(TunBoxTextColors.primaryFor(this.themeRevision))
@@ -1197,15 +1231,9 @@ struct AdLogsPage {
           }.width('100%')
 
           if (this.automaticModuleDomains.length > 0) { this.AutomaticModuleResult() }
-          if (this.awaitingHomeSample && !this.recording) {
-            Text('开屏已记录。等广告播完后点「采集首页」，再切回同一个 APP 的首页浏览。系统会用两轮完整记录生成候选模块。')
-              .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-            Button('重新采集开屏', { type: ButtonType.Normal }).height(36).fontSize(12).width('100%')
-              .onClick((): void => this.toggle(true))
-          }
-          if (!this.recording && !this.selectingModule && this.retestId.length === 0 && !this.automaticModuleSaved) {
-            Button('手动采集', { type: ButtonType.Normal }).height(36).fontSize(12).width('100%').enabled(!this.adBusy)
-              .onClick((): void => this.toggle(true, true))
+          if (this.showTargetName && !this.automaticModuleSaved) {
+            TextInput({ text: this.targetName, placeholder: 'APP 名称（选填，如中国联通）' }).maxLength(33)
+              .onChange((value: string): void => { this.targetName = value; })
           }
           if (this.retestId.length > 0) {
             Text(this.retestResult || '开始后重新打开目标 App，观察开屏广告。复测会统计当前模块覆盖域名的命中结果。')
