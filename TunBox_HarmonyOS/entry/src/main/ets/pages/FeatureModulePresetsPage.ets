@@ -165,6 +165,7 @@ struct FeatureModulePresetsPage {
             return false;
           }
           current.presetRules = draft;
+          current.updatedAt = Date.now();
           settings.featureModules[id] = current;
           return true;
         });

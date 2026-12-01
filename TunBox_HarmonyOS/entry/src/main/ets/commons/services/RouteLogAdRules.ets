@@ -131,7 +131,8 @@ export class RouteLogAdRules {
   }
 
   static async create(moduleId: string, name: string, domains: string[],
-    presetRules: FeatureModulePresetRule[] = [], sourceUrl: string = ''): Promise<boolean> {
+    presetRules: FeatureModulePresetRule[] = [], sourceUrl: string = '',
+    details: FeatureModuleSetting | null = null): Promise<boolean> {
     const title = name.trim();
     const hosts = FeatureModules.normalizedDomains(domains);
     if (!moduleId.startsWith(FeatureModules.GENERATED_PREFIX) || title.length === 0
@@ -148,8 +149,15 @@ export class RouteLogAdRules {
       const setting = new FeatureModuleSetting();
       setting.title = title;
       setting.sourceUrl = sourceUrl;
+      setting.updatedAt = Date.now();
+      setting.description = details?.description ?? '';
+      setting.version = details?.version ?? '';
+      setting.origin = details?.origin ?? (sourceUrl.length > 0 ? 'github' : 'capture');
+      setting.sourceRuleKeys = details?.sourceRuleKeys ?? null;
       setting.domains = hosts;
       setting.presetRules = presetRules.length > 0 ? presetRules : null;
+      setting.enabled = details?.enabled === true && (hosts.length > 0
+        || presetRules.some((rule: FeatureModulePresetRule): boolean => rule.enabled && FeatureModules.canEnablePreset(rule)));
       settings.featureModules[moduleId] = setting;
       created = true;
       return true;
@@ -207,24 +215,23 @@ export class RouteLogAdRules {
         return false;
       }
       const before = settings.featureModules[moduleId] ?? new FeatureModuleSetting();
-      const after = new FeatureModuleSetting();
-      after.title = before.title;
-      after.sourceUrl = before.sourceUrl;
-      after.presetRules = before.presetRules;
-      after.enabled = before.enabled || enable;
+      const after = before;
       const domains = FeatureModules.normalizedDomains(before.domains);
       change.added = !FeatureModules.effectiveRules(module, before).some((rule: FeatureModulePresetRule): boolean =>
         FeatureModules.ruleMatches(rule, host));
-      change.enabledByAction = after.enabled && !before.enabled;
+      change.enabledByAction = enable && !before.enabled;
       if (!change.added && !change.enabledByAction) {
         result.message = `「${module.title}」已有这条规则。`;
         return false;
       }
-      after.domains = change.added ? domains.concat(host) : domains;
-      if (after.domains.length > FeatureModuleSetting.MAX_DOMAINS) {
+      const nextDomains = change.added ? domains.concat(host) : domains;
+      if (nextDomains.length > FeatureModuleSetting.MAX_DOMAINS) {
         result.message = '此模块的采集域名已满，请先移除一条。';
         return false;
       }
+      after.domains = nextDomains;
+      after.enabled = before.enabled || enable;
+      after.updatedAt = Date.now();
       title = module.title;
       active = after.enabled;
       ruleMode = settings.proxyMode !== 'global' && settings.proxyMode !== 'direct';

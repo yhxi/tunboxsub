@@ -42,6 +42,7 @@ export class RouteLogCapture {
   private dropped: number = 0;
   private droppedThisCapture: number = 0;
   private deadline: number = 0;
+  private durationSeconds: number = CAPTURE_MINUTES * 60;
   private expiryTimer: number = -1;
   private expired: boolean = false;
   private gapOpen: boolean = false;
@@ -56,6 +57,10 @@ export class RouteLogCapture {
   enabled(): boolean { return this.requested; }
   currentCaptureId(): number { return this.captureId; }
   timedOut(): boolean { return this.expired; }
+  captureDurationSeconds(): number { return this.durationSeconds; }
+  remainingSeconds(): number {
+    return this.requested ? Math.max(0, Math.ceil((this.deadline - Date.now()) / 1000)) : 0;
+  }
 
   private updateCountdown(): void {
     if (!this.requested) { return; }
@@ -99,7 +104,7 @@ export class RouteLogCapture {
     return this.stream.phase();
   }
 
-  start(context: Context): void {
+  start(context: Context, seconds: number = CAPTURE_MINUTES * 60): void {
     if (this.requested) { return; }
     this.context = context;
     this.captureId++;
@@ -108,7 +113,9 @@ export class RouteLogCapture {
     this.requested = true;
     this.expired = false;
     this.gapOpen = false;
-    this.deadline = Date.now() + CAPTURE_MINUTES * MINUTE_MS;
+    this.durationSeconds = Number.isFinite(seconds) ? Math.min(CAPTURE_MINUTES * 60, Math.max(1, Math.floor(seconds)))
+      : CAPTURE_MINUTES * 60;
+    this.deadline = Date.now() + this.durationSeconds * 1000;
     this.updateCountdown();
     this.openedDuringCapture = false;
     this.retryCount = 0;
@@ -146,6 +153,13 @@ export class RouteLogCapture {
   clear(): void {
     this.rows = [];
     this.dropped = 0;
+    this.droppedThisCapture = 0;
+    this.emit();
+  }
+
+  discardCurrent(): void {
+    if (this.requested) { this.stop(); }
+    this.rows = this.rows.filter((row: RouteLogRecord): boolean => row.captureId !== this.captureId);
     this.droppedThisCapture = 0;
     this.emit();
   }

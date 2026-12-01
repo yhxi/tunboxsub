@@ -61,9 +61,16 @@ export class FeatureModuleSetting {
   static readonly MAX_TITLE: number = 36;
   static readonly MAX_DOMAINS: number = 40;
   static readonly MAX_PRESET_RULES: number = 512;
+  static readonly MAX_DESCRIPTION: number = 240;
+  static readonly MAX_VERSION: number = 32;
 
   title: string = '';
+  description: string = '';
+  version: string = '';
+  updatedAt: number = 0;
+  origin: string = '';
   sourceUrl: string = '';
+  sourceRuleKeys: string[] | null = null;
   enabled: boolean = false;
   domains: string[] = [];
   presetRules: FeatureModulePresetRule[] | null = null;
@@ -685,7 +692,18 @@ export class AppSettings {
         const module = new FeatureModuleSetting();
         module.title = typeof stored.title === 'string'
           ? stored.title.trim().slice(0, FeatureModuleSetting.MAX_TITLE) : '';
+        module.description = typeof stored.description === 'string' ?
+          stored.description.trim().slice(0, FeatureModuleSetting.MAX_DESCRIPTION) : '';
+        module.version = typeof stored.version === 'string' ?
+          stored.version.trim().slice(0, FeatureModuleSetting.MAX_VERSION) : '';
+        module.updatedAt = typeof stored.updatedAt === 'number' && Number.isFinite(stored.updatedAt)
+          && stored.updatedAt > 0 && stored.updatedAt <= 8640000000000000 ? stored.updatedAt : 0;
+        module.origin = ['github', 'file', 'manual', 'capture'].includes(stored.origin) ? stored.origin : '';
         module.sourceUrl = typeof stored.sourceUrl === 'string' ? stored.sourceUrl.slice(0, 2048) : '';
+        if (Array.isArray(stored.sourceRuleKeys)) {
+          module.sourceRuleKeys = stored.sourceRuleKeys.slice(0, FeatureModuleSetting.MAX_PRESET_RULES)
+            .filter((key: string): boolean => typeof key === 'string' && key.length <= 260);
+        }
         module.enabled = stored.enabled;
         module.domains = Array.isArray(stored.domains)
           ? stored.domains.filter((domain: string): boolean => typeof domain === 'string' && domain.length <= 254)

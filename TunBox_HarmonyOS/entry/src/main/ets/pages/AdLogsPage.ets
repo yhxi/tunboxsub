@@ -1,9 +1,9 @@
 import { promptAction } from '@kit.ArkUI';
-import { util } from '@kit.ArkTS';
 import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
-import { FeatureModuleSetting } from '../commons/models/AppSettings';
+import { FeatureModulePresetRule, FeatureModuleSetting } from '../commons/models/AppSettings';
 import { FeatureModule, FeatureModules } from '../commons/services/FeatureModules';
+import { FeatureModuleWorkspace, ModuleImportParams } from '../commons/services/FeatureModuleWorkspace';
 import { LogAdCollectionEntry, LogAdRuleChange, RouteLogAdRules } from '../commons/services/RouteLogAdRules';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
 import { RouteLogRecord } from '../commons/services/RouteLogRecord';
@@ -61,8 +61,10 @@ class AdLogGroup {
 const adCapture = new RouteLogCapture('ad_log_minutes');
 const MARK_BEFORE_MS = 20000;
 const MARK_AFTER_MS = 10000;
+const QUICK_CAPTURE_SECONDS = 30;
 let adMarks: AdLogMark[] = [];
 let lastAdMarkId = 0;
+let analyzedQuickCapture = 0;
 
 @Entry
 @Component
@@ -70,6 +72,7 @@ struct AdLogsPage {
   @StorageLink('theme_revision') themeRevision: number = 0;
   @StorageLink('ad_log_minutes') private remainingMinutes: number = 0;
   @StorageLink('feature_rule_apply_status') private applyStatus: string = '';
+  @StorageLink('feature_module_created') @Watch('onModuleCreated') private moduleCreated: number = 0;
   @State private phase: string = 'idle';
   @State private logFailure: string = '';
   @State private recording: boolean = false;
@@ -96,6 +99,9 @@ struct AdLogsPage {
   @State private selectingModule: boolean = false;
   @State private moduleDomains: string[] = [];
   @State private moduleTitle: string = '';
+  @State private includeSubdomains: boolean = false;
+  @State private quickCapture: boolean = false;
+  @State private secondsLeft: number = 0;
   @State private marks: AdLogMark[] = [];
   @State private selectedMarkId: number = 0;
   @State private detailDomain: string = '';
@@ -105,6 +111,8 @@ struct AdLogsPage {
   private readonly results: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
   private readonly addedRows: RouteLogRows<LogAdCollectionEntry> = new RouteLogRows<LogAdCollectionEntry>();
   private flushTimer: number = -1;
+  private countdownTimer: number = -1;
+  private previewOpened: boolean = false;
   private readonly listener: () => void = (): void => this.scheduleRefresh();
 
   onPageShow(): void {
@@ -112,6 +120,11 @@ struct AdLogsPage {
     this.capture.addListener(this.listener);
     this.capture.refresh();
     this.refresh();
+    if (this.countdownTimer < 0) {
+      this.countdownTimer = setInterval((): void => {
+        if (this.quickCapture && this.recording) { this.secondsLeft = this.capture.remainingSeconds(); }
+      }, 250);
+    }
     if (this.addedView) { this.loadAdCollection(); }
   }
 
@@ -121,6 +134,7 @@ struct AdLogsPage {
   private detach(): void {
     this.capture.removeListener(this.listener);
     if (this.flushTimer >= 0) { clearTimeout(this.flushTimer); this.flushTimer = -1; }
+    if (this.countdownTimer >= 0) { clearInterval(this.countdownTimer); this.countdownTimer = -1; }
   }
 
   private scheduleRefresh(): void {
@@ -132,6 +146,12 @@ struct AdLogsPage {
   }
 
   private refresh(): void {
+    this.recording = this.capture.enabled();
+    this.quickCapture = this.capture.captureDurationSeconds() === QUICK_CAPTURE_SECONDS;
+    this.secondsLeft = this.capture.remainingSeconds();
+    if (!this.recording && this.quickCapture && this.capture.currentCaptureId() > analyzedQuickCapture) {
+      this.finishQuickCapture();
+    }
     const mark = this.selectedMark();
     const snapshot = this.capture.snapshot(this.allCaptures || mark !== undefined);
     const rows = mark === undefined ? snapshot : snapshot.filter((row: RouteLogRecord): boolean =>
@@ -146,7 +166,6 @@ struct AdLogsPage {
     this.count = filtered.length;
     this.domainCount = filtered.filter((group: AdLogGroup): boolean => !group.latest.interrupted).length;
     this.hasRecords = this.capture.hasRows();
-    this.recording = this.capture.enabled();
     this.canMark = this.recording || this.capture.hasCurrentRows();
     this.phase = this.capture.phase();
     this.logFailure = this.capture.failureReason();
@@ -228,16 +247,58 @@ struct AdLogsPage {
     return this.marks.findIndex((mark: AdLogMark): boolean => mark.id === this.selectedMarkId) + 1;
   }
 
-  private toggle(): void {
+  private toggle(quick: boolean = false): void {
     if (this.capture.enabled()) {
       this.capture.stop();
     } else {
+      this.resetModuleSelection();
+      this.adNotice = '';
+      this.addedView = false;
       this.allCaptures = false;
       this.selectedMarkId = 0;
+      this.selectedApp = '';
+      this.keyword = '';
       this.suspectedOnly = true;
       this.routeFilter = '';
-      this.capture.start(getContext(this) as Context);
+      this.capture.start(getContext(this) as Context, quick ? QUICK_CAPTURE_SECONDS : 600);
     }
+    this.refresh();
+  }
+
+  private finishQuickCapture(): void {
+    analyzedQuickCapture = this.capture.currentCaptureId();
+    const rows = this.capture.snapshot(false);
+    const all = new Set<string>();
+    const candidates: string[] = [];
+    for (const entry of rows) {
+      if (entry.interrupted || (this.selectedApp.length > 0 && entry.app !== this.selectedApp)) { continue; }
+      const host = FeatureModules.destinationDomain(entry.destination);
+      if (!host || all.has(host)) { continue; }
+      all.add(host);
+      if (FeatureModules.adSignal(host).length > 0 && candidates.length < FeatureModuleSetting.MAX_DOMAINS) {
+        candidates.push(host);
+      }
+    }
+    this.addedView = false;
+    this.allCaptures = false;
+    this.selectedMarkId = 0;
+    this.routeFilter = '';
+    this.detailDomain = '';
+    this.suspectedOnly = candidates.length > 0;
+    this.selectingModule = all.size > 0;
+    this.moduleDomains = candidates;
+    this.includeSubdomains = false;
+    this.moduleTitle = '广告采集 ' + this.timeLabel(Date.now()).slice(0, 5);
+    this.adNotice = all.size > 0
+      ? `采集到 ${all.size} 个域名，预选 ${candidates.length} 个疑似广告域名。请确认后预览规则。`
+      : '本次未记录到域名。连接 VPN 后重试，并在采集时打开目标 App。';
+  }
+
+  private cancelQuickCapture(): void {
+    analyzedQuickCapture = this.capture.currentCaptureId();
+    this.capture.discardCurrent();
+    this.resetModuleSelection();
+    this.adNotice = '已取消本次采集。';
     this.refresh();
   }
 
@@ -253,6 +314,12 @@ struct AdLogsPage {
       return '采集中断，正在重连…';
     }
     return '开始采集后，可保持去广告模块开启。';
+  }
+
+  private captureStatus(): string {
+    if (!this.recording) { return this.statusText(); }
+    return this.quickCapture ? this.statusText() + ' · ' + this.secondsLeft + ' 秒'
+      : this.statusText() + ' · ' + this.remainingMinutes + ' 分钟';
   }
 
   private routeKind(row: RouteLogRecord): string {
@@ -354,6 +421,7 @@ struct AdLogsPage {
     this.selectingModule = false;
     this.moduleDomains = [];
     this.moduleTitle = '';
+    this.includeSubdomains = false;
     if (wasSelecting) { this.refresh(); }
   }
 
@@ -363,11 +431,12 @@ struct AdLogsPage {
     this.selectingModule = true;
     this.detailDomain = '';
     this.moduleTitle = '';
+    this.includeSubdomains = false;
     this.refresh();
   }
 
   private selectModuleDomain(domain: string, checked: boolean): void {
-    if (this.adBusy || domain.length === 0) { return; }
+    if (this.adBusy || domain.length === 0 || (checked && FeatureModules.protectsRule(domain, this.includeSubdomains))) { return; }
     const selected = this.moduleDomains.includes(domain);
     if (checked === selected) { return; }
     if (!checked) {
@@ -379,25 +448,45 @@ struct AdLogsPage {
     }
   }
 
-  private async createModule(): Promise<void> {
+  private onModuleCreated(): void {
+    if (!this.previewOpened) { return; }
+    this.previewOpened = false;
+    this.resetModuleSelection();
+    this.adNotice = '模块已生成，可回到功能模块查看。';
+  }
+
+  private selectVisibleCandidates(): void {
+    const selected: string[] = [];
+    let available = 0;
+    for (let index = 0; index < this.results.totalCount(); index++) {
+      const host = this.results.getData(index).domain;
+      if (!host || FeatureModules.protectsRule(host, this.includeSubdomains) || selected.includes(host)) { continue; }
+      available++;
+      if (selected.length < FeatureModuleSetting.MAX_DOMAINS) { selected.push(host); }
+    }
+    this.moduleDomains = selected;
+    if (available > selected.length) { this.adNotice = `已选择前 ${selected.length} 个域名，可用搜索缩小范围。`; }
+  }
+
+  private setCaptureScope(include: boolean): void {
+    this.includeSubdomains = include;
+    if (!include) { return; }
+    const count = this.moduleDomains.length;
+    this.moduleDomains = this.moduleDomains.filter((domain: string): boolean => !FeatureModules.protectsRule(domain, true));
+    if (this.moduleDomains.length !== count) { this.adNotice = '已移除扩大范围后会覆盖播放服务的域名。'; }
+  }
+
+  private openCapturePreview(): void {
     const title = this.moduleTitle.trim();
     if (this.adBusy || title.length === 0 || this.moduleDomains.length === 0) { return; }
-    this.adBusy = true;
-    try {
-      await SettingsService.init(getContext(this) as Context);
-      const created = await RouteLogAdRules.create(FeatureModules.GENERATED_PREFIX + util.generateRandomUUID(),
-        title, this.moduleDomains);
-      if (created) {
-        this.resetModuleSelection();
-        this.adNotice = `已生成「${title}」，可回到功能模块开启。`;
-      } else {
-        this.adNotice = '无法生成模块，请检查名称、域名数量和模块数量。';
-      }
-    } catch (_error) {
-      this.adNotice = '生成状态未确认，请到功能模块查看。';
-    } finally {
-      this.adBusy = false;
-    }
+    const params = new ModuleImportParams();
+    params.mode = 'capture';
+    params.title = title;
+    params.text = this.moduleDomains.map((domain: string): string =>
+      FeatureModuleWorkspace.ruleLine(new FeatureModulePresetRule(domain, this.includeSubdomains, true))).join('\n');
+    this.previewOpened = true;
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/FeatureModuleImportPage', params: params })
+      .catch((): void => { this.previewOpened = false; this.adNotice = '无法打开规则预览。'; });
   }
 
   private async loadAdCollection(): Promise<void> {
@@ -586,7 +675,7 @@ struct AdLogsPage {
   @Builder
   LogMenu() {
     Menu() {
-      MenuItem({ content: this.recording ? '停止采集' : '开始采集' })
+      MenuItem({ content: this.recording ? '停止采集' : '开始 10 分钟采集' })
         .onClick((): void => this.toggle())
       MenuItem({ content: '清空日志' }).enabled(this.hasRecords || this.marks.length > 0)
         .onClick((): void => this.clearAdLogs())
@@ -675,17 +764,17 @@ struct AdLogsPage {
               .fontSize(11).width('100%').fontColor(TunBoxColors.primaryFor(this.themeRevision))
           }
         }.layoutWeight(1)
-        if (!FeatureModules.protectsPlayback(domain) && this.selectingModule) {
+        if (this.selectingModule && !FeatureModules.protectsRule(domain, this.includeSubdomains)) {
           Checkbox({ name: domain })
             .select(this.moduleDomains.includes(domain))
             .enabled(!this.adBusy)
             .accessibilityText('选择 ' + domain)
             .onChange((checked: boolean): void => this.selectModuleDomain(domain, checked))
-        } else if (this.routeKind(row) === 'blocked' && row.rule.length > 0) {
+        } else if (!this.selectingModule && this.routeKind(row) === 'blocked' && row.rule.length > 0) {
           Button('规则来源').height(30).fontSize(12).enabled(!this.adBusy)
             .accessibilityText('查看 ' + domain + ' 的拦截规则')
             .onClick((): void => { this.inspectBlockedRule(row); })
-        } else if (!FeatureModules.protectsPlayback(domain)) {
+        } else if (!this.selectingModule && !FeatureModules.protectsPlayback(domain)) {
           Button('加入').height(30).fontSize(12).enabled(!this.adBusy)
             .accessibilityText('加入 ' + domain)
             .onClick((): void => { this.openAdPicker(domain); })
@@ -698,15 +787,32 @@ struct AdLogsPage {
 
   @Builder
   ModuleSelection() {
-    Column({ space: 6 }) {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text('已选 ' + this.moduleDomains.length + ' 个域名').fontSize(13).fontWeight(FontWeight.Bold).layoutWeight(1)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Button('全选当前').height(36).fontSize(11).enabled(!this.adBusy && !this.recording && this.domainCount > 0)
+          .onClick((): void => { this.selectVisibleCandidates(); })
+        Button('清空选择').height(36).fontSize(11).enabled(this.moduleDomains.length > 0)
+          .onClick((): void => { this.moduleDomains = []; })
+      }.width('100%')
+      Row({ space: 8 }) {
+        Text(this.includeSubdomains ? '拦截域名及子域名' : '仅拦截所选域名').fontSize(12).layoutWeight(1)
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        Toggle({ type: ToggleType.Switch, isOn: this.includeSubdomains })
+          .accessibilityText('同时拦截子域名')
+          .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
+          .onChange((include: boolean): void => { this.setCaptureScope(include); })
+      }.width('100%')
       TextInput({ text: this.moduleTitle, placeholder: '模块名称' }).height(38).width('100%')
         .maxLength(FeatureModuleSetting.MAX_TITLE).enabled(!this.adBusy)
         .onChange((value: string): void => { this.moduleTitle = value; })
       Row({ space: 8 }) {
         Button('取消').height(34).enabled(!this.adBusy).onClick((): void => this.resetModuleSelection())
-        Button(`生成模块（${this.moduleDomains.length}）`).height(34).layoutWeight(1)
+        Button('预览模块规则').height(40).layoutWeight(1)
           .enabled(!this.adBusy && this.moduleTitle.trim().length > 0 && this.moduleDomains.length > 0)
-          .onClick((): void => { this.createModule(); })
+          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+          .onClick((): void => { this.openCapturePreview(); })
       }.width('100%')
     }.width('100%').padding(10).borderRadius(TunBoxGeometry.cardRadius)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
@@ -805,11 +911,11 @@ struct AdLogsPage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
-        TopNavBar({ title: '广告日志', hasBack: true }) {
+        TopNavBar({ title: '广告采集', hasBack: true }) {
           Row({ space: 6 }) {
-            Button(this.recording ? '停止采集' : '开始采集')
-              .fontSize(12).height(34).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-              .onClick((): void => this.toggle())
+            Button(this.recording ? (this.quickCapture ? '结束并分析' : '停止采集') : '采集 30 秒')
+              .fontSize(12).height(38).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+              .onClick((): void => this.toggle(true))
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ic_more')).width(18).height(18)
                 .fillColor(TunBoxTextColors.primaryFor(this.themeRevision))
@@ -821,10 +927,11 @@ struct AdLogsPage {
         }
         Column({ space: 10 }) {
           Row({ space: 8 }) {
-            Text(this.recording && this.remainingMinutes > 0
-              ? this.statusText() + ' · 剩余 ' + this.remainingMinutes + ' 分钟' : this.statusText())
-              .layoutWeight(1).fontSize(11)
+            Text(this.captureStatus()).layoutWeight(1).fontSize(12)
               .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            if (this.quickCapture && this.recording) {
+              Button('取消本次').height(34).fontSize(11).onClick((): void => { this.cancelQuickCapture(); })
+            }
             if (this.phase === 'retrying') {
               Button('立即重连').fontSize(11).height(30).onClick((): void => this.capture.refresh())
             }

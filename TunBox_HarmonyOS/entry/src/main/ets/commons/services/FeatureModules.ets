@@ -59,7 +59,10 @@ export class FeatureModules {
   static readonly BUILT_IN: FeatureModule[] = [FeatureModules.HONGGUO];
 
   static list(saved: Record<string, FeatureModuleSetting>): FeatureModule[] {
-    const modules = FeatureModules.BUILT_IN.slice();
+    const modules = FeatureModules.BUILT_IN.map((module: FeatureModule): FeatureModule => {
+      const title = saved[module.id]?.title ?? '';
+      return title.length > 0 ? new FeatureModule(module.id, title, module.preset, false) : module;
+    });
     for (const id of Object.keys(saved)) {
       const setting = saved[id];
       if (id.startsWith(FeatureModules.GENERATED_PREFIX) && setting.title.length > 0) {
