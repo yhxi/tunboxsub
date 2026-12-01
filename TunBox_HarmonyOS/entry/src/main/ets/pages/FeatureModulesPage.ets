@@ -66,6 +66,15 @@ struct FeatureModulesPage {
     try {
       await SettingsService.init(getContext(this) as Context);
       this.applySettings(await SettingsService.load());
+      const captured = AppStorage.get<string>('captured_feature_module_id') ?? '';
+      if (captured.length > 0 && this.modules[captured] !== undefined) {
+        AppStorage.setOrCreate('captured_feature_module_id', '');
+        this.enabledOnly = false;
+        this.moduleSearch = '';
+        this.domainQuery = '';
+        this.domainPage = 0;
+        this.activeId = captured;
+      }
       this.ready = true;
     } catch (_error) {
       this.notice = '无法读取模块设置，请重试。';
@@ -95,9 +104,13 @@ struct FeatureModulesPage {
 
   private visibleModules(): FeatureModule[] {
     const query = this.moduleSearch.trim().toLowerCase();
-    return FeatureModules.list(this.modules).filter((item: FeatureModule): boolean =>
+    const visible = FeatureModules.list(this.modules).filter((item: FeatureModule): boolean =>
       (!this.enabledOnly || this.moduleEnabled(item.id)) && (query.length === 0
         || (item.title + ' ' + (this.modules[item.id]?.description ?? '') + ' ' + this.sourceLabel(item)).toLowerCase().includes(query)));
+    return visible.filter((item: FeatureModule): boolean => !item.generated)
+      .concat(visible.filter((item: FeatureModule): boolean => item.generated)
+        .sort((a: FeatureModule, b: FeatureModule): number =>
+          (this.modules[b.id]?.updatedAt ?? 0) - (this.modules[a.id]?.updatedAt ?? 0)));
   }
 
   private sourceLabel(module: FeatureModule): string {
@@ -507,9 +520,12 @@ struct FeatureModulesPage {
         this.Metric('sources', 'GitHub 来源')
       }.width('100%')
       Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+      Button('广告采集 · 30 秒自动建模块').height(46).width('100%').fontSize(14).fontWeight(FontWeight.Medium)
+        .enabled(!this.busy).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+        .onClick((): void => { this.openAdLogs(); })
       Row({ space: 8 }) {
         Button('新建模块').height(44).layoutWeight(1).fontSize(13).enabled(this.ready && !this.busy && !this.pendingWrite)
-          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+          .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
           .onClick((): void => { this.openEditor('manual'); })
         Button('导入模块').height(44).layoutWeight(1).fontSize(13).enabled(this.ready && !this.busy && !this.pendingWrite)
           .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
@@ -530,7 +546,7 @@ struct FeatureModulesPage {
       }.width('100%')
     }.height(58).layoutWeight(1).borderRadius(12).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
       .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
-      .enabled(kind === 'diagnose' ? this.ready : kind === 'capture' ? !this.busy :
+      .enabled(kind === 'diagnose' ? this.ready :
         this.ready && !this.busy && !this.pendingWrite)
       .accessibilityText(label).onClick((): void => { action(); })
   }
@@ -634,7 +650,6 @@ struct FeatureModulesPage {
         Column({ space: 12 }) {
           this.Overview()
           Row({ space: 8 }) {
-            this.Tool('广告采集', $r('app.media.ic_route'), (): void => { this.openAdLogs(); }, 'capture')
             this.Tool('域名检测', $r('app.media.ic_search'), (): void => { this.diagnosisOpen = !this.diagnosisOpen; }, 'diagnose')
             this.Tool('批量更新', $r('app.media.ic_refresh'), (): void => { this.checkUpdates(); }, 'update')
           }.width('100%')

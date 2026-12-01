@@ -370,7 +370,7 @@ export function buildCheckSpecs(): CheckSpec[] {
     (p: LinkHealthProbes): Promise<ProbeOutcome> => p.probeDns()));
   specs.push(new CheckSpec(CheckIds.EGRESS_IPV4, 'IPv4 出口连通 (generate_204)',
     (p: LinkHealthProbes): Promise<ProbeOutcome> => p.probeIpv4Egress()));
-  specs.push(new CheckSpec(CheckIds.IPV6, 'IPv6 可用性（IPv4-only 规格，恒为 skip）',
+  specs.push(new CheckSpec(CheckIds.IPV6, 'IPv6 DNS 应答（AAAA）',
     (p: LinkHealthProbes): Promise<ProbeOutcome> => p.probeIpv6()));
   specs.push(new CheckSpec(CheckIds.INTENT, '意图与真实状态一致性',
     (p: LinkHealthProbes): Promise<ProbeOutcome> => p.probeIntentConsistency()));
@@ -454,10 +454,10 @@ export class LinkHealthChecker {
     const t0 = this.nowFn();
     let outcome: ProbeOutcome;
     try {
-      const timeoutOutcome = ProbeOutcome.fail(
-        '检查超时（' + this.perCheckTimeoutMs + 'ms 未返回）',
-        '该项可能挂死，请检查网络或内核状态后重试',
-        repairForCheck(spec.id));
+      const timeoutText = '检查超时（' + this.perCheckTimeoutMs + 'ms 未返回）';
+      const uncertain = spec.id === CheckIds.NODE || spec.id === CheckIds.TUN || spec.id === CheckIds.IPV6;
+      const timeoutOutcome = uncertain ? ProbeOutcome.skip(timeoutText + '，尚未确认状态')
+        : ProbeOutcome.fail(timeoutText, '请检查网络或内核状态后重试', repairForCheck(spec.id));
       // callProbe 已把「同步抛错 / 异步 reject」收敛为 fail，这里只需再兜超时
       outcome = await withOutcomeTimeout(this.callProbe(spec), this.perCheckTimeoutMs, timeoutOutcome);
     } catch (e) {

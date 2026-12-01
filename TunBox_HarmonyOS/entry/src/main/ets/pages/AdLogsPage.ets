@@ -1,4 +1,5 @@
 import { promptAction } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
 import { FeatureModulePresetRule, FeatureModuleSetting } from '../commons/models/AppSettings';
@@ -101,6 +102,10 @@ struct AdLogsPage {
   @State private moduleTitle: string = '';
   @State private includeSubdomains: boolean = false;
   @State private quickCapture: boolean = false;
+  @State private showLogDetails: boolean = false;
+  @State private automaticModuleId: string = '';
+  @State private automaticModuleSaved: boolean = false;
+  @State private automaticModuleDomains: string[] = [];
   @State private secondsLeft: number = 0;
   @State private marks: AdLogMark[] = [];
   @State private selectedMarkId: number = 0;
@@ -113,6 +118,7 @@ struct AdLogsPage {
   private flushTimer: number = -1;
   private countdownTimer: number = -1;
   private previewOpened: boolean = false;
+  private automaticModuleTitle: string = '';
   private readonly listener: () => void = (): void => this.scheduleRefresh();
 
   onPageShow(): void {
@@ -248,10 +254,15 @@ struct AdLogsPage {
   }
 
   private toggle(quick: boolean = false): void {
+    if (this.adBusy) { return; }
     if (this.capture.enabled()) {
       this.capture.stop();
     } else {
       this.resetModuleSelection();
+      this.automaticModuleId = '';
+      this.automaticModuleSaved = false;
+      this.automaticModuleDomains = [];
+      this.showLogDetails = !quick;
       this.adNotice = '';
       this.addedView = false;
       this.allCaptures = false;
@@ -269,13 +280,17 @@ struct AdLogsPage {
     analyzedQuickCapture = this.capture.currentCaptureId();
     const rows = this.capture.snapshot(false);
     const all = new Set<string>();
+    const candidateApps = new Set<string>();
     const candidates: string[] = [];
     for (const entry of rows) {
       if (entry.interrupted || (this.selectedApp.length > 0 && entry.app !== this.selectedApp)) { continue; }
       const host = FeatureModules.destinationDomain(entry.destination);
-      if (!host || all.has(host)) { continue; }
+      if (!host) { continue; }
+      const ad = !FeatureModules.protectsRule(host, false) && FeatureModules.adSignal(host).length > 0;
+      if (ad) { candidateApps.add(entry.app); }
+      if (all.has(host)) { continue; }
       all.add(host);
-      if (FeatureModules.adSignal(host).length > 0 && candidates.length < FeatureModuleSetting.MAX_DOMAINS) {
+      if (ad && candidates.length < FeatureModuleSetting.MAX_DOMAINS) {
         candidates.push(host);
       }
     }
@@ -285,13 +300,56 @@ struct AdLogsPage {
     this.routeFilter = '';
     this.detailDomain = '';
     this.suspectedOnly = candidates.length > 0;
-    this.selectingModule = all.size > 0;
-    this.moduleDomains = candidates;
+    this.selectingModule = false;
+    this.moduleDomains = [];
     this.includeSubdomains = false;
-    this.moduleTitle = '广告采集 ' + this.timeLabel(Date.now()).slice(0, 5);
-    this.adNotice = all.size > 0
-      ? `采集到 ${all.size} 个域名，预选 ${candidates.length} 个疑似广告域名。请确认后预览规则。`
-      : '本次未记录到域名。连接 VPN 后重试，并在采集时打开目标 App。';
+    if (candidates.length === 0) {
+      this.adNotice = all.size > 0 ? `记录到 ${all.size} 个域名。没有识别到疑似广告，可查看明细手动选择。`
+        : '本次未记录到域名。连接 VPN 后重试，并在采集时打开目标 App。';
+      return;
+    }
+    const app = candidateApps.size === 1 ? Array.from(candidateApps)[0].trim() : '';
+    const time = this.timeLabel(Date.now()).slice(0, 5);
+    this.automaticModuleTitle = (app.length > 0 ? app : '广告采集').slice(0, FeatureModuleSetting.MAX_TITLE - 6) + ' ' + time;
+    this.automaticModuleId = FeatureModules.GENERATED_PREFIX + util.generateRandomUUID();
+    this.automaticModuleDomains = candidates;
+    this.saveAutomaticModule();
+  }
+
+  private async saveAutomaticModule(): Promise<void> {
+    if (this.adBusy || this.automaticModuleSaved || this.automaticModuleDomains.length === 0) { return; }
+    this.adBusy = true;
+    const id = this.automaticModuleId;
+    const title = this.automaticModuleTitle;
+    const rules = this.automaticModuleDomains.map((domain: string): FeatureModulePresetRule =>
+      new FeatureModulePresetRule(domain, false, true));
+    this.adNotice = '';
+    try {
+      await SettingsService.init(getContext(this) as Context);
+      const details = new FeatureModuleSetting();
+      details.origin = 'capture';
+      details.description = `30 秒广告采集自动识别的 ${rules.length} 条精确域名规则。`;
+      const saved = await RouteLogAdRules.create(id, title, [], rules, '', details);
+      if (!saved) {
+        // Persist the same card when an earlier attempt changed memory but failed to flush.
+        if ((await SettingsService.load()).featureModules[id] === undefined) {
+          this.adNotice = '模块未保存，请检查是否已达模块数量上限。';
+          return;
+        }
+        await SettingsService.flushNow();
+      }
+      this.automaticModuleSaved = true;
+    } catch (_error) {
+      this.adNotice = '保存未确认，可重试创建。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private showAutomaticModule(): void {
+    if (!this.automaticModuleSaved) { return; }
+    AppStorage.setOrCreate('captured_feature_module_id', this.automaticModuleId);
+    this.getUIContext().getRouter().back();
   }
 
   private cancelQuickCapture(): void {
@@ -677,10 +735,29 @@ struct AdLogsPage {
     Menu() {
       MenuItem({ content: this.recording ? '停止采集' : '开始 10 分钟采集' })
         .onClick((): void => this.toggle())
-      MenuItem({ content: '清空日志' }).enabled(this.hasRecords || this.marks.length > 0)
+      MenuItem({ content: '清空日志' }).enabled(!this.adBusy && (this.hasRecords || this.marks.length > 0))
         .onClick((): void => this.clearAdLogs())
-      MenuItem({ content: '筛选', builder: this.FilterMenu })
+      if (this.showLogDetails) { MenuItem({ content: '筛选', builder: this.FilterMenu }) }
     }
+  }
+
+  @Builder
+  AutomaticModuleResult() {
+    Column({ space: 8 }) {
+      Text(this.automaticModuleSaved ? '已自动创建模块' : this.adBusy ? '正在创建模块…' : '已识别广告域名')
+        .width('100%').fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      Text(this.automaticModuleTitle + ' · ' + this.automaticModuleDomains.length + ' 条规则')
+        .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      if (this.automaticModuleSaved) {
+        Text('模块已保存，确认规则后可开启。').width('100%').fontSize(12)
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        Button('查看模块').width('100%').height(40).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+          .onClick((): void => this.showAutomaticModule())
+      } else if (!this.adBusy) {
+        Button('重试创建').width('100%').height(40).onClick((): void => { this.saveAutomaticModule(); })
+      }
+    }.width('100%').padding(14).borderRadius(TunBoxGeometry.cardRadius)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
   }
 
   @Builder
@@ -913,8 +990,9 @@ struct AdLogsPage {
       Column() {
         TopNavBar({ title: '广告采集', hasBack: true }) {
           Row({ space: 6 }) {
-            Button(this.recording ? (this.quickCapture ? '结束并分析' : '停止采集') : '采集 30 秒')
+            Button(this.recording ? (this.quickCapture ? '结束并生成' : '停止采集') : '采集并生成')
               .fontSize(12).height(38).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+              .enabled(!this.adBusy)
               .onClick((): void => this.toggle(true))
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ic_more')).width(18).height(18)
@@ -937,30 +1015,38 @@ struct AdLogsPage {
             }
           }.width('100%')
 
-          Row({ space: 6 }) {
-            if (!this.addedView) {
-              this.CaptureScopeButton('本次', false)
-              this.CaptureScopeButton('全部', true)
-              Button('疑似广告', { type: ButtonType.Normal }).height(30).fontSize(12)
-                .padding({ left: 8, right: 8 }).borderRadius(10)
-                .backgroundColor(this.suspectedOnly ? TunBoxColors.primaryFor(this.themeRevision)
-                  : TunBoxColors.surfaceCard(this.themeRevision))
-                .fontColor(this.suspectedOnly ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
-                  : TunBoxTextColors.secondaryFor(this.themeRevision))
-                .onClick((): void => {
-                  this.suspectedOnly = !this.suspectedOnly;
-                  if (this.suspectedOnly && this.selectedMarkId > 0) { this.routeFilter = ''; }
-                  this.refresh();
-                })
-            }
-            Blank()
-            Button(this.addedView ? '返回采集' : '已加入', { type: ButtonType.Normal }).height(30).fontSize(12)
-              .padding({ left: 9, right: 9 }).borderRadius(10)
-              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-              .fontColor(TunBoxColors.primaryFor(this.themeRevision)).enabled(!this.adBusy)
-              .onClick((): void => this.toggleAdCollection())
-          }.width('100%')
-          if (!this.addedView) { this.IncidentMarks() }
+          if (this.automaticModuleDomains.length > 0) { this.AutomaticModuleResult() }
+          if (this.hasRecords || this.showLogDetails) {
+            Button(this.showLogDetails ? '收起采集明细' : '查看采集明细', { type: ButtonType.Normal })
+              .height(36).fontSize(12).width('100%').enabled(!this.adBusy)
+              .onClick((): void => { this.showLogDetails = !this.showLogDetails; })
+          }
+          if (this.showLogDetails) {
+            Row({ space: 6 }) {
+              if (!this.addedView) {
+                this.CaptureScopeButton('本次', false)
+                this.CaptureScopeButton('全部', true)
+                Button('疑似广告', { type: ButtonType.Normal }).height(30).fontSize(12)
+                  .padding({ left: 8, right: 8 }).borderRadius(10)
+                  .backgroundColor(this.suspectedOnly ? TunBoxColors.primaryFor(this.themeRevision)
+                    : TunBoxColors.surfaceCard(this.themeRevision))
+                  .fontColor(this.suspectedOnly ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+                    : TunBoxTextColors.secondaryFor(this.themeRevision))
+                  .onClick((): void => {
+                    this.suspectedOnly = !this.suspectedOnly;
+                    if (this.suspectedOnly && this.selectedMarkId > 0) { this.routeFilter = ''; }
+                    this.refresh();
+                  })
+              }
+              Blank()
+              Button(this.addedView ? '返回采集' : '已加入', { type: ButtonType.Normal }).height(30).fontSize(12)
+                .padding({ left: 9, right: 9 }).borderRadius(10)
+                .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                .fontColor(TunBoxColors.primaryFor(this.themeRevision)).enabled(!this.adBusy)
+                .onClick((): void => this.toggleAdCollection())
+            }.width('100%')
+            if (!this.addedView) { this.IncidentMarks() }
+          }
           if (this.adNotice.length > 0 || this.applyStatus === 'pending' || this.applyStatus === 'unsaved') {
             Row({ space: 8 }) {
               Text(this.adNotice.length > 0 ? this.adNotice
@@ -974,10 +1060,16 @@ struct AdLogsPage {
               }
             }.width('100%')
           }
-          if (this.addedView) {
-            this.AdCollection()
-          } else {
-            this.LogFeed()
+          if (this.showLogDetails) {
+            if (this.addedView) {
+              this.AdCollection()
+            } else {
+              this.LogFeed()
+            }
+          } else if (!this.hasRecords && this.adNotice.length === 0 && this.automaticModuleDomains.length === 0) {
+            Text('采集 30 秒。打开目标 App 触发广告，识别后会自动创建模块。')
+              .width('100%').padding({ top: 12 }).fontSize(13)
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
         }
         .width('100%').layoutWeight(1)

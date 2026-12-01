@@ -20,14 +20,12 @@ export interface OrchestratorHealthView {
   hasSubscriptions(): boolean;
   /** 当前订阅内节点数量 */
   subsNodeCount(): number;
-  /** 当前（上次/目标）节点名 */
-  currentNodeName(): string;
-  /** 当前节点配置是否可生成有效 YAML */
-  isCurrentNodeValid(): boolean;
+  /** 连接时检查内核策略组，离线时检查可用的本地配置。 */
+  checkCurrentNode(): Promise<ProbeOutcome>;
   /** 扩展进程心跳是否新鲜（内核存活） */
   isHeartbeatAlive(): boolean;
-  /** 隧道存活标记文件是否存在 */
-  isTunnelMarkerPresent(): boolean;
+  /** 扩展进程报告的隧道状态，空字符串表示尚无证据。 */
+  tunnelHealthPhase(): string;
   /** 持久化的用户连接意图 */
   isDesiredConnected(): Promise<boolean>;
   /** 连接意图与真实内核状态是否一致 */
@@ -73,11 +71,7 @@ export class OrchestratorHealthProbes implements LinkHealthProbes {
   }
 
   probeNode(): Promise<ProbeOutcome> {
-    if (this.view.isCurrentNodeValid()) {
-      return Promise.resolve(ProbeOutcome.pass('当前节点配置可生成', this.view.currentNodeName()));
-    }
-    return Promise.resolve(ProbeOutcome.fail('当前节点配置缺失或无效',
-      '请重新选择节点或刷新订阅', 'reselect-node'));
+    return this.view.checkCurrentNode();
   }
 
   probeVpnAuth(): Promise<ProbeOutcome> {
@@ -87,22 +81,29 @@ export class OrchestratorHealthProbes implements LinkHealthProbes {
       return Promise.resolve(ProbeOutcome.fail('VPN 能力授权缺失: ' + err,
         '请在系统弹窗中允许 VPN 连接', 'grant-vpn-permission'));
     }
-    if (this.view.isTunnelMarkerPresent() || this.view.isHeartbeatAlive()) {
-      return Promise.resolve(ProbeOutcome.pass('VPN 能力已授权（隧道标记/心跳存在）'));
+    if (this.view.isHeartbeatAlive()) {
+      return Promise.resolve(ProbeOutcome.pass('VPN 能力已授权（扩展进程心跳存在）'));
     }
     return Promise.resolve(ProbeOutcome.skip('未处于连接态，无法判定 VPN 授权'));
   }
 
-  probeTun(): Promise<ProbeOutcome> {
-    if (this.view.isTunnelMarkerPresent()) {
-      return Promise.resolve(ProbeOutcome.pass('TUN 已建立（存在存活标记）'));
-    }
-    return this.view.isDesiredConnected().then((desired: boolean): ProbeOutcome => {
-      if (desired) {
-        return ProbeOutcome.fail('期望已连接但缺少 TUN 存活标记', '请重建隧道', 'rebuild-tun');
-      }
+  async probeTun(): Promise<ProbeOutcome> {
+    if (!await this.view.isDesiredConnected()) {
       return ProbeOutcome.skip('未请求连接，跳过 TUN 检查');
-    });
+    }
+    const phase = this.view.tunnelHealthPhase();
+    if (phase === 'starting' || phase === 'recovering' || phase === 'leak-blocked') {
+      return ProbeOutcome.skip('VPN 正在启动或恢复，请稍后再检查 TUN');
+    }
+    if (phase === 'failed' || phase === 'stopped') {
+      return ProbeOutcome.fail('VPN 扩展报告隧道已停止或失败', '请重建 VPN 连接', 'rebuild-tun');
+    }
+    const alive = this.view.isHeartbeatAlive() || await this.controllerAlive();
+    if (alive && phase === 'running') {
+      return ProbeOutcome.pass('VPN 扩展报告 TUN 已运行');
+    }
+    if (alive) { return ProbeOutcome.skip('扩展或内核仍有响应，暂未取得 TUN 运行状态'); }
+    return ProbeOutcome.fail('未取得 TUN 运行证据，扩展心跳和控制接口均无响应', '请重建 VPN 连接', 'rebuild-tun');
   }
 
   async probeCore(): Promise<ProbeOutcome> {
@@ -164,8 +165,7 @@ export class OrchestratorHealthProbes implements LinkHealthProbes {
       if (ok) {
         return ProbeOutcome.pass('IPv6 DNS 可返回 AAAA（不代表出口已验证）');
       }
-      return ProbeOutcome.fail('未取得 AAAA；当前 DNS 模式也可能主动抑制 IPv6 应答',
-        '检查最终 DNS 模式与假 IPv6 池；此结果不能单独判定运营商或代理出口不支持 IPv6', 'check-uplink');
+      return ProbeOutcome.skip('本次未取得 AAAA，IPv6 出口未确认。当前 DNS 模式也可能抑制 AAAA 应答。');
     });
   }
 

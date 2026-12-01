@@ -21,7 +21,7 @@ import { ConnectionOrchestrator, ReconnectRuntimeState } from '../commons/servic
 import { SettingsService } from '../commons/services/SettingsService';
 import {
   LinkHealthItem, LinkHealthReport, summarize, runLinkHealthCheck,
-  repairSteps, HealthStatus, HealthOverall
+  repairSteps, HealthStatus, HealthOverall, ProbeOutcome
 } from '../commons/services/LinkHealthChecker';
 import { OrchestratorHealthProbes, OrchestratorHealthView } from '../commons/services/OrchestratorHealthProbes';
 import { CoreLogStream, CoreLogLine } from '../commons/services/CoreLogStream';
@@ -49,20 +49,16 @@ class OrchestratorHealthViewAdapter implements OrchestratorHealthView {
     return this.orch.subsNodeCount();
   }
 
-  currentNodeName(): string {
-    return this.orch.currentNodeName();
-  }
-
-  isCurrentNodeValid(): boolean {
-    return this.orch.isCurrentNodeValid();
+  checkCurrentNode(): Promise<ProbeOutcome> {
+    return this.orch.checkCurrentNode();
   }
 
   isHeartbeatAlive(): boolean {
     return this.orch.isHeartbeatAlive();
   }
 
-  isTunnelMarkerPresent(): boolean {
-    return this.orch.isTunnelMarkerPresent();
+  tunnelHealthPhase(): string {
+    return this.orch.tunnelHealthPhase();
   }
 
   isDesiredConnected(): Promise<boolean> {
@@ -303,9 +299,10 @@ export struct DiagnosticsSheet {
       const coreUp = d !== null && d.coreRunning;
       const vpnOn = d !== null && d.vpnActive;
       const apiUp = d !== null && d.clashApiReachable;
-      const uptime = d !== null ? d.uptimeSeconds : 0;
+      const uptime = d !== null && vpnOn && d.startedAt > 0 ? Math.max(0, Math.floor((Date.now() - d.startedAt) / 1000)) : 0;
+      const mode = d?.proxyMode || 'unknown';
       parts.push(`core=${coreUp ? 'up' : 'down'} vpn=${vpnOn ? 'on' : 'off'} `
-        + `api=${apiUp ? 'reachable' : 'unreachable'} uptime=${uptime}s`);
+        + `api=${apiUp ? 'reachable' : 'unreachable'} proxyMode=${mode} uptime=${uptime}s`);
       parts.push(`health overall=${this.overall.length > 0 ? this.overall : 'n/a'} `
         + `pass=${this.passCount} fail=${this.failCount} skip=${this.skipCount} `
         + `repairSteps=${this.repairCount} running=${this.running}`);

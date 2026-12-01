@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.yhxi.tunboxsub",
     "vendor": "TunboxSub",
-    "versionCode": 629,
-    "versionName": "0.9.9.23",
+    "versionCode": 631,
+    "versionName": "0.9.9.25",
     "icon": "$media:layered_image",
     "label": "$string:app_name",
     "alternateIcons": [

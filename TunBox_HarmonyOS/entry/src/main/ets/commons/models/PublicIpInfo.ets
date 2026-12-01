@@ -33,6 +33,7 @@ export class AppDiagnostics {
   lastError: string = '';
   uptimeSeconds: number = 0;
   connectionState: string = '';
+  proxyMode: string = '';
   currentNode: string = '';
   uploadSpeed: number = 0;
   downloadSpeed: number = 0;

@@ -60,7 +60,7 @@ import {
 import { SingleFlightTestCore } from './TestCoreFlight';
 import { NetworkStateWatcher, NetworkStateListener, NetTypes } from './NetworkStateWatcher';
 import {
-  LinkHealthReport, LinkHealthSummary, runLinkHealthCheck, summarize, repairSteps, RepairActions
+  LinkHealthReport, LinkHealthSummary, ProbeOutcome, runLinkHealthCheck, summarize, repairSteps, RepairActions
 } from './LinkHealthChecker';
 import { OrchestratorHealthProbes, OrchestratorHealthView } from './OrchestratorHealthProbes';
 import { NodeSortSnapshot, NodeLatencyRecord } from './NodeSortPersistence';
@@ -1005,15 +1005,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * "打开 App → 直接显示真实 VPN 状态"）。缺文件/损坏返回 ok=false 视图。
    */
   extensionStatus(): ExtensionStatusView {
+    const view = this.readExtensionStatus();
+    // UI 呈现相位：结合租约新鲜度归一（running→connected，recovering/leak-blocked 原样）。
+    this.uiPhase = deriveUiPhase(view, this.isCoreAliveByHeartbeat());
+    return view;
+  }
+
+  private readExtensionStatus(): ExtensionStatusView {
     if (this.context === null) {
       return new ExtensionStatusView();
     }
     const res: SyncReadResult = privateFs.readCapped(
       `${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`, MAX_STATE_FILE_BYTES);
-    const view = parseExtensionStatus(res.ok ? res.text : '');
-    // UI 呈现相位：结合租约新鲜度归一（running→connected，recovering/leak-blocked 原样）。
-    this.uiPhase = deriveUiPhase(view, this.isCoreAliveByHeartbeat());
-    return view;
+    return parseExtensionStatus(res.ok && !res.truncated ? res.text : '');
   }
 
   /** 最近一次从 Extension 状态还原的 UI 相位（connected/recovering/leak-blocked/...）。 */
@@ -2691,16 +2695,51 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
-  isCurrentNodeValid(): boolean {
-    return this.lastNode !== null && ClashConfigGenerator.proxyYamlLine(this.lastNode).length > 0;
+  async checkCurrentNode(): Promise<ProbeOutcome> {
+    const seq = this.connectSeq;
+    const generation = this.sessionGeneration;
+    if (this.isRuleSessionCurrent(seq, generation)) {
+      const mode = this.currentProxyMode();
+      if (mode === 'direct') { return ProbeOutcome.skip('当前使用直连模式，无需代理节点'); }
+      const group = mode === 'global' ? 'GLOBAL' : (this.kernelSelection.groupName() || 'PROXY');
+      const selected = await this.api.readKernelSelection(group);
+      if (!this.isRuleSessionCurrent(seq, generation) || mode !== this.currentProxyMode()) {
+        return ProbeOutcome.skip('连接状态已变化，请重新自检');
+      }
+      if (selected === null || selected.group !== group) {
+        return ProbeOutcome.skip('尚未读取到当前策略组的节点');
+      }
+      if (selected.nowIsLeaf && selected.now.length > 0) {
+        return ProbeOutcome.pass('内核已确认策略组出口', `${selected.group} → ${selected.now}`);
+      }
+      if (selected.dynamic) {
+        return ProbeOutcome.pass('内核策略组已有自动选择候选', selected.group);
+      }
+      return ProbeOutcome.fail('当前策略组没有选中可用出口', '请检查该组的节点或刷新订阅', 'reselect-node');
+    }
+    const node = this.lastNode;
+    if (node !== null) {
+      if (CoreNodeBridge.isShadow(node) || node.id.startsWith('profile:')) {
+        return ProbeOutcome.skip('订阅节点由内核管理，连接后可确认策略组出口');
+      }
+      if (ClashConfigGenerator.proxyYamlLine(node).length > 0) {
+        return ProbeOutcome.pass('当前节点配置可生成', node.name);
+      }
+    }
+    return await this.isDesiredConnected()
+      ? ProbeOutcome.fail('当前节点配置缺失或无效', '请重新选择节点或刷新订阅', 'reselect-node')
+      : ProbeOutcome.skip('未请求连接，尚无可检查的节点');
   }
 
   isHeartbeatAlive(): boolean {
     return this.isCoreAliveByHeartbeat();
   }
 
-  isTunnelMarkerPresent(): boolean {
-    return this.readStartOk();
+  tunnelHealthPhase(): string {
+    if (this.state === ConnState.CONNECTING || this.state === ConnState.RECONNECTING) { return 'starting'; }
+    if (this.state === ConnState.RECOVERING) { return 'recovering'; }
+    const status = this.readExtensionStatus();
+    return status.ok ? status.phase : '';
   }
 
   async isDesiredConnected(): Promise<boolean> {
@@ -2821,7 +2860,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return res.ok ? res.text.trim() : '';
   }
 
-  private clearStartError(): void {
+  private clearStartError(preserveRuntimeStatus: boolean = false): void {
     if (this.context === null) {
       return;
     }
@@ -2835,12 +2874,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       // 文件不存在属正常
     }
-    // Extension 权威态与心跳租约同属隧道生命周期，断开时一并清除，
-    // 防止 UI 冷启动读到上一会话的陈旧 running 而误判为已连接。
-    try {
-      fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
-    } catch (e) {
-      // 文件不存在属正常
+    // 新一轮启动时清掉旧状态。启动成功后清理握手文件时须保留本轮扩展写入的运行态。
+    if (!preserveRuntimeStatus) {
+      try {
+        fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
+      } catch (e) {
+        // 文件不存在属正常
+      }
     }
     // 拉起送达标记随启动生命周期复位（判定本身按时间戳过滤，清盘只为留痕干净）
     try {
@@ -5149,7 +5189,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.recoveryAttempts = 0;
       this.automaticRecoveryActive = false;
       this.startMonitors();
-      this.clearStartError(); // 连接成功，清掉启动标记文件
+      this.clearStartError(true); // 连接成功，清掉启动标记并保留扩展运行态
       // 内核已接受本次配置 ⇒ 才把暂存文件提升为**正式配置**（2026-10-22 冷启动口径）：
       // 写 `${configPath}.tmp` 再 rename（同目录 rename 原子），任何时刻磁盘上都有一份完整文件；
       // 拒载路径从来不走到这里 ⇒ 正式配置保持上一份能用的字节。
@@ -6265,6 +6305,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     d.uptimeSeconds = this.startedAt > 0 ? Math.floor((Date.now() - this.startedAt) / 1000) : 0;
     d.lastError = this.lastError;
     d.connectionState = String(this.state);
+    d.proxyMode = this.currentProxyMode('');
     d.currentNode = this.lastNodeName;
     d.uploadSpeed = this.traffic.uploadSpeed;
     d.downloadSpeed = this.traffic.downloadSpeed;
