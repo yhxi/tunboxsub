@@ -1,0 +1,268 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#EEEBE4"
+    },
+    {
+      "name": "brand_primary",
+      "value": "#8C4A22"
+    },
+    {
+      "name": "ui_background",
+      "value": "#EEEBE4"
+    },
+    {
+      "name": "ui_background_raised",
+      "value": "#EFE8DE"
+    },
+    {
+      "name": "ui_surface",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_surface_strong",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_surface_translucent",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_surface_muted",
+      "value": "#EFE8DE"
+    },
+    {
+      "name": "ui_glass_highlight",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "ui_glass_highlight_soft",
+      "value": "#EFE8DE"
+    },
+    {
+      "name": "ui_tile_fill",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_tile_gloss",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_tile_deep",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_glass_edge",
+      "value": "#CDC3B4"
+    },
+    {
+      "name": "ui_glass_glow",
+      "value": "#148C4A22"
+    },
+    {
+      "name": "ui_input_background",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_primary",
+      "value": "#8C4A22"
+    },
+    {
+      "name": "ui_primary_blue",
+      "value": "#8C4A22"
+    },
+    {
+      "name": "ui_primary_blue_fill",
+      "value": "#F0E4D6"
+    },
+    {
+      "name": "ui_accent",
+      "value": "#00BA66"
+    },
+    {
+      "name": "ui_success",
+      "value": "#258144"
+    },
+    {
+      "name": "ui_warning",
+      "value": "#8A4B00"
+    },
+    {
+      "name": "ui_error",
+      "value": "#A82D26"
+    },
+    {
+      "name": "ui_text_primary",
+      "value": "#25231F"
+    },
+    {
+      "name": "ui_text_secondary",
+      "value": "#514A40"
+    },
+    {
+      "name": "ui_text_tertiary",
+      "value": "#655D51"
+    },
+    {
+      "name": "ui_text_on_brand",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "ui_text_blue",
+      "value": "#8C4A22"
+    },
+    {
+      "name": "ui_text_error",
+      "value": "#A82D26"
+    },
+    {
+      "name": "ui_text_violet",
+      "value": "#8C4A22"
+    },
+    {
+      "name": "ui_border",
+      "value": "#CDC3B4"
+    },
+    {
+      "name": "ui_border_strong",
+      "value": "#D4BCA7"
+    },
+    {
+      "name": "ui_button_disabled",
+      "value": "#BDB3A5"
+    },
+    {
+      "name": "ui_overlay",
+      "value": "#66000000"
+    },
+    {
+      "name": "ui_shadow",
+      "value": "#1A433126"
+    },
+    {
+      "name": "ui_nav_background",
+      "value": "#FAF7F0"
+    },
+    {
+      "name": "ui_selected_background",
+      "value": "#F0E4D6"
+    },
+    {
+      "name": "ui_status_tint",
+      "value": "#148C4A22"
+    },
+    {
+      "name": "ui_power_glow_active",
+      "value": "#3300BA66"
+    },
+    {
+      "name": "ui_power_glow_idle",
+      "value": "#148C4A22"
+    },
+    {
+      "name": "ui_power_ring_active",
+      "value": "#9900BA66"
+    },
+    {
+      "name": "ui_power_ring_idle",
+      "value": "#528C4A22"
+    },
+    {
+      "name": "ui_power_inner_active",
+      "value": "#1F00BA66"
+    },
+    {
+      "name": "ui_power_inner_idle",
+      "value": "#F0E4D6"
+    },
+    {
+      "name": "ui_backdrop_start",
+      "value": "#EEEBE4"
+    },
+    {
+      "name": "ui_backdrop_middle",
+      "value": "#E9E4DB"
+    },
+    {
+      "name": "ui_backdrop_end",
+      "value": "#E9E4DB"
+    },
+    {
+      "name": "form_background",
+      "value": "#F8FAFC"
+    },
+    {
+      "name": "form_toggle_connected_surface",
+      "value": "#E3F8ED"
+    },
+    {
+      "name": "form_toggle_idle_surface",
+      "value": "#E8F4FD"
+    },
+    {
+      "name": "form_outline",
+      "value": "#DCE4ED"
+    },
+    {
+      "name": "form_switch_track",
+      "value": "#ADBACC"
+    },
+    {
+      "name": "form_button_connected",
+      "value": "#0B745B"
+    },
+    {
+      "name": "form_text_primary",
+      "value": "#1D2430"
+    },
+    {
+      "name": "form_text_secondary",
+      "value": "#5A6678"
+    },
+    {
+      "name": "form_status_connected",
+      "value": "#0B8064"
+    },
+    {
+      "name": "form_status_busy",
+      "value": "#8A4B00"
+    },
+    {
+      "name": "form_status_failed",
+      "value": "#A82D26"
+    },
+    {
+      "name": "form_status_idle",
+      "value": "#5A6678"
+    },
+    {
+      "name": "form_panel_background",
+      "value": "#EDF2F7"
+    },
+    {
+      "name": "form_refresh_background",
+      "value": "#EFF4FF"
+    },
+    {
+      "name": "form_button_background",
+      "value": "#0A59F7"
+    },
+    {
+      "name": "form_button_disabled",
+      "value": "#ADB8CB"
+    },
+    {
+      "name": "form_button_text",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "form_download_speed",
+      "value": "#0A59F7"
+    },
+    {
+      "name": "form_upload_speed",
+      "value": "#00BA66"
+    }
+  ]
+}

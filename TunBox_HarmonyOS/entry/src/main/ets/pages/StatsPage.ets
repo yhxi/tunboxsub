@@ -1,0 +1,1215 @@
+/**
+ * 数据页（页签「数据」）—— 内容对齐 ClashPlus 1.2.7 `views/stats/stats.dart`
+ *
+ * ## 卡片
+ * 1. 速率卡：实时速率双曲线（下载/上传）+ 峰值/平均 + 本次连接/累计总量/今日
+ * 2. 内存占用 / 运行时间：**两张独立卡片**（2026-10-28 用户要求）+ 图标
+ * 3. 出口 IP 卡：国旗 + 国家/城市 + ISP + ASN + 时区
+ * 4. 连通性卡：默认 google.com / github.com，可增删；TCP443 直连或 HTTP(S) 经本机代理
+ *
+ * ## 注意（真机踩坑）
+ * 动态数值一律在 build 里**直接读 this.<state>**，不要经 @Builder 的值参数传递：
+ * ArkUI 的 @Builder 值参数不是响应式的，传进去的 string/number 变化不会重渲染 ——
+ * 之前「内存占用 / 运行时间不显示（实际是永不刷新）」就是这个原因。
+ */
+import { promptAction , LengthMetrics} from '@kit.ArkUI';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
+import { TunBoxTextColors } from '../theme/TextColors';
+import { TopNavBar } from '../components/TopNavBar';
+import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
+import { ConnectionOrchestrator, ConnState } from '../commons/services/ConnectionOrchestrator';
+import { DailyPoint, TrafficStatsStore, TrafficStatsView } from '../commons/services/TrafficStatsStore';
+import {
+  ConnectivityProbe,
+  ConnectivityEntry,
+  ProbeKind,
+  ProbeState,
+  ProbeResult
+} from '../commons/services/ConnectivityProbe';
+import { PublicIpService } from '../commons/services/PublicIpService';
+import { PublicIpInfo } from '../commons/models/PublicIpInfo';
+import { AppLogger } from '../commons/utils/AppLogger';
+import { MemorySamplePolicy } from '../commons/services/MemorySamplePolicy';
+import { ConnEvent, ConnEventKind } from '../commons/services/ConnectionEvents';
+
+const TAG = 'StatsPage';
+/** 速率曲线采样点数（与主页 RateChart 的 26 点窗口一致） */
+const RATE_POINTS: number = 26;
+/** 记账 tick 间隔（ms）—— Plus 数值卡轮询周期同为 1000ms */
+const TICK_MS: number = 1000;
+/** 每多少个 tick 落盘一次（5s） */
+/** 内存端点轮询间隔（tick 数） */
+const MEMORY_EVERY: number = 2;
+/** 速率卡数值行的种类：TrafficMetricRow 凭它在 @Builder 内部直接读 @State（见文件头「真机踩坑」） */
+const METRIC_PEAK: number = 0;
+const METRIC_AVG: number = 1;
+const METRIC_SESSION: number = 2;
+const METRIC_LIFETIME: number = 3;
+const METRIC_TODAY: number = 4;
+
+function zeroRatePoints(): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < RATE_POINTS; i++) {
+    out.push(0);
+  }
+  return out;
+}
+
+/** 两位国家码 → 国旗 emoji（Plus `_countryCodeToEmoji` 同款） */
+function countryCodeToFlag(code: string): string {
+  const cc: string = code.trim().toUpperCase();
+  if (cc.length !== 2) {
+    return '';
+  }
+  const a: number = cc.charCodeAt(0) - 65;
+  const b: number = cc.charCodeAt(1) - 65;
+  if (a < 0 || a > 25 || b < 0 || b > 25) {
+    return '';
+  }
+  return String.fromCharCode(0x1F1E6 + a) + String.fromCharCode(0x1F1E6 + b);
+}
+
+/**
+ * 双线速率曲线（对齐 Plus `_TrafficChartPainter` 的双序列 + 平滑折线）。
+ * 纵轴按窗口峰值归一化（下限 1 B/s 防除零），横轴等分。
+ */
+@Component
+struct StatsRateChart {
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  @Prop upPoints: number[] = [];
+  @Prop downPoints: number[] = [];
+
+  @State private chartW: number = 300;
+  @State private chartH: number = 92;
+
+  private toPoints(data: number[]): number[][] {
+    const n: number = Math.max(2, data.length);
+    const out: number[][] = [];
+    for (let i = 0; i < data.length; i++) {
+      const v: number = Math.min(1, Math.max(0, data[i]));
+      const x: number = i * (this.chartW / (n - 1));
+      const y: number = this.chartH - v * (this.chartH - 8) - 4;
+      out.push([x, y]);
+    }
+    return out;
+  }
+
+  private areaOf(data: number[]): number[][] {
+    const line: number[][] = this.toPoints(data);
+    const closed: number[][] = line.slice();
+    closed.push([this.chartW, this.chartH]);
+    closed.push([0, this.chartH]);
+    return closed;
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Polygon({ width: this.chartW, height: this.chartH })
+        .points(this.areaOf(this.downPoints))
+        .fill(TunBoxColors.primaryLightFor(this.themeRevision))
+        .stroke(Color.Transparent)
+        .strokeWidth(0)
+      Polyline({ width: this.chartW, height: this.chartH })
+        .points(this.toPoints(this.downPoints))
+        .stroke(TunBoxColors.primaryFor(this.themeRevision))
+        .strokeWidth(2.2)
+        .strokeLineCap(LineCapStyle.Round)
+        .strokeLineJoin(LineJoinStyle.Round)
+        .fill(Color.Transparent)
+      Polyline({ width: this.chartW, height: this.chartH })
+        .points(this.toPoints(this.upPoints))
+        .stroke(TunBoxColors.success)
+        .strokeWidth(2)
+        .strokeLineCap(LineCapStyle.Round)
+        .strokeLineJoin(LineJoinStyle.Round)
+        .fill(Color.Transparent)
+    }
+    .width('100%')
+    .height(this.chartH)
+    .onAreaChange((_old: Area, cur: Area) => {
+      const w: number = Number(cur.width);
+      const h: number = Number(cur.height);
+      if (!Number.isNaN(w) && w > 0) {
+        this.chartW = w;
+      }
+      if (!Number.isNaN(h) && h > 0) {
+        this.chartH = h;
+      }
+    })
+  }
+}
+
+/** 清零日滚轮的选项：「1 日」…「28 日」（下标 = 日 - 1） */
+function resetDayLabels(): string[] {
+  const out: string[] = [];
+  for (let d = 1; d <= 28; d++) {
+    out.push(`${d} 日`);
+  }
+  return out;
+}
+
+/**
+ * 每月清零日选择弹窗：滚轮滑动选 1–28 日，「确定」才生效。
+ *
+ * 2026-11-12 用户要求：原来是点一下加一天，想回退或跨很多天要连点十几二十次；
+ * 且每点一次就立刻落盘并触发一次「是否到清零日」判定。改成弹出滚轮，一次选定。
+ */
+@CustomDialog
+struct ResetDayDialog {
+  controller?: CustomDialogController;
+  /** 仅供配色 token 登记重绘依赖（themeRevision 必须在 build 表达式里被读到） */
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  /** 打开时的清零日（滚轮初始位置）；每次弹出在 aboutToAppear 里从存储现读 */
+  private initialDay: number = 1;
+  /** 滚轮当前停留的日 */
+  @State day: number = 1;
+  onPick: (day: number) => void = (_day: number) => {};
+
+  aboutToAppear(): void {
+    this.initialDay = TrafficStatsStore.resetDayValue();
+    this.day = this.initialDay;
+  }
+
+  build() {
+    Column({ space: 12 }) {
+      Text('每月清零日')
+        .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .width('100%')
+      Text(`每月 ${this.day} 日 00:00 自动清零累计总量`)
+        .fontSize(11.5).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .width('100%')
+      TextPicker({ range: resetDayLabels(), selected: this.initialDay - 1 })
+        .width('100%')
+        .height(180)
+        .canLoop(true)
+        .disappearTextStyle({ color: TunBoxTextColors.mutedFor(this.themeRevision) })
+        .textStyle({ color: TunBoxTextColors.secondaryFor(this.themeRevision) })
+        .selectedTextStyle({ color: TunBoxTextColors.primaryFor(this.themeRevision) })
+        .onChange((_value: string | string[], index: number | number[]): void => {
+          if (typeof index === 'number') {
+            this.day = index + 1;
+          }
+        })
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1).height(38).borderRadius(8)
+          .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+          .fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).fontSize(13)
+          .borderWidth(1).borderColor(TunBoxColors.cardBorder(this.themeRevision))
+          .onClick((): void => {
+            if (this.controller !== undefined) {
+              this.controller.close();
+            }
+          })
+        Button('确定')
+          .layoutWeight(1).height(38).borderRadius(8)
+          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).fontColor(TunBoxColors.textOnPrimaryFor(this.themeRevision)).fontSize(13)
+          .onClick((): void => {
+            const picked: number = this.day;
+            if (this.controller !== undefined) {
+              this.controller.close();
+            }
+            this.onPick(picked);
+          })
+      }
+      .width('100%')
+    }
+    .padding(20)
+    .borderRadius(20)
+    // 沉浸光感：材质由系统托管，根容器不设不透明底色/模糊/自定义阴影（与其余弹窗一致）。
+  }
+}
+
+@Component
+export struct StatsPage {
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  @Prop @Watch('onActiveChanged') active: boolean = true;
+
+  @State private upPoints: number[] = zeroRatePoints();
+  @State private downPoints: number[] = zeroRatePoints();
+  @State private upSpeed: number = 0;
+  @State private downSpeed: number = 0;
+  @State private isConnected: boolean = false;
+
+  @State private memoryText: string = '--';
+  @State private uptimeText: string = '--:--:--';
+
+  @State private ipText: string = '';
+  @State private ipCountry: string = '';
+  @State private ipFlag: string = '';
+  @State private ipCity: string = '';
+  @State private ipIsp: string = '';
+  @State private ipAsn: string = '';
+  @State private ipTimezone: string = '';
+  /** 0=空 1=加载中 2=成功 3=失败 */
+  @State private ipState: number = 0;
+  @State private exitRoute: string = '';
+
+  @State private entries: ConnectivityEntry[] = [];
+  @State private addingHost: boolean = false;
+  @State private hostInput: string = '';
+  @State private testingAll: boolean = false;
+  @State private testCancelling: boolean = false;
+  @State private testDone: number = 0;
+  @State private testTotal: number = 0;
+  private testRevision: number = 0;
+
+  @State private lifetimeUp: number = 0;
+  @State private lifetimeDown: number = 0;
+  @State private sessionUp: number = 0;
+  @State private sessionDown: number = 0;
+  @State private peakUp: number = 0;
+  @State private peakDown: number = 0;
+  @State private avgUp: number = 0;
+  @State private avgDown: number = 0;
+  @State private resetDay: number = 1;
+  @State private todayUp: number = 0;
+  @State private todayDown: number = 0;
+  @State private dailyMonth: boolean = false;
+  @State private dailyPoints: DailyPoint[] = [];
+  @State private dailyPeak: number = 0;
+  @State private dailySummary: string = '';
+
+  private orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
+  private tickToken: number = -1;
+  private tickCount: number = 0;
+  private memoryBusy: boolean = false;
+  private ipBusy: boolean = false;
+  /** RSS 回落只记一次日志（避免每秒刷屏） */
+  private rssReadLogged: boolean = false;
+  private ipQueuedTrigger: string = '';
+  private ipRequestId: number = 0;
+  private ipActiveRequestId: number = 0;
+  private pageMounted: boolean = false;
+  private connEventToken: number = -1;
+  private bootstrapStarted: boolean = false;
+  private ready: boolean = false;
+  private windowUpPeak: number = 1;
+  private windowDownPeak: number = 1;
+  /** 清零日滚轮弹窗（初始位置由弹窗自己在 aboutToAppear 里读存储，不靠这里传值） */
+  private resetDayDialog: CustomDialogController = new CustomDialogController({
+    builder: ResetDayDialog({
+      onPick: (day: number): void => { this.applyResetDay(day); }
+    })
+  });
+
+  aboutToAppear(): void {
+    this.pageMounted = true;
+    if (this.connEventToken < 0) {
+      this.connEventToken = this.orchestrator.subscribeConnEvents((event: ConnEvent): void => {
+        if (!this.active || !this.ready) { return; }
+        if (event.kind === ConnEventKind.EXIT) {
+          const exit = this.orchestrator.connectedRouteLabel();
+          if (exit !== this.exitRoute) {
+            this.exitRoute = exit;
+            this.clearIpInfo();
+            this.queryIp('stats-exit-changed');
+          }
+          return;
+        }
+        if (event.kind !== ConnEventKind.STATE) { return; }
+        const connected: boolean = event.state === ConnState.CONNECTED;
+        this.isConnected = connected;
+        this.exitRoute = connected ? this.orchestrator.connectedRouteLabel() : '';
+        this.clearIpInfo();
+        if (connected) {
+          this.queryIp('stats-connected');
+          this.refreshMemory();
+        } else {
+          this.memoryText = '--';
+          this.uptimeText = '--:--:--';
+        }
+      });
+    }
+    if (this.ready) {
+      this.onActiveChanged();
+    } else {
+      this.bootstrap();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.cancelConnectivityBatch();
+    if (this.connEventToken >= 0) {
+      this.orchestrator.unsubscribeConnEvents(this.connEventToken);
+      this.connEventToken = -1;
+    }
+    this.pageMounted = false;
+    this.ipRequestId += 1;
+    this.ipQueuedTrigger = '';
+    this.stopTick();
+    TrafficStatsStore.persist(true).catch((): void => {});
+  }
+
+  private onActiveChanged(): void {
+    if (!this.active || !this.pageMounted) {
+      this.stopTick();
+      this.ipRequestId += 1;
+      this.ipQueuedTrigger = '';
+      return;
+    }
+    if (!this.ready || this.tickToken >= 0) { return; }
+    this.tickCount = 0;
+    this.tick();
+    this.startTick();
+    if (this.isConnected) {
+      this.queryIp('stats-shown');
+      this.refreshMemory();
+    } else {
+      this.clearIpInfo();
+    }
+  }
+
+  private async bootstrap(): Promise<void> {
+    if (this.bootstrapStarted) {
+      return;
+    }
+    this.bootstrapStarted = true;
+    try {
+      const ctx: Context = getContext(this) as Context;
+      await TrafficStatsStore.init(ctx);
+      // 记账 tick 由 App 侧启动（TrafficStatsStore.startAccounting）；此处幂等兜底。
+      TrafficStatsStore.startAccounting();
+      await ConnectivityProbe.init(ctx);
+      const hosts: string[] = await ConnectivityProbe.loadHosts();
+      const list: ConnectivityEntry[] = [];
+      for (let i = 0; i < hosts.length; i++) {
+        const e: ConnectivityEntry = new ConnectivityEntry();
+        e.host = hosts[i];
+        e.kind = ProbeKind.HTTPS;
+        list.push(e);
+      }
+      this.entries = list;
+    } catch (e) {
+      AppLogger.warn(TAG, `bootstrap failed: ${AppLogger.errText(e)}`);
+    }
+    this.ready = true;
+    this.onActiveChanged();
+  }
+
+  private reloadStats(): void {
+    const v: TrafficStatsView = TrafficStatsStore.view();
+    this.lifetimeUp = v.lifetimeUp;
+    this.lifetimeDown = v.lifetimeDown;
+    this.sessionUp = v.sessionUp;
+    this.sessionDown = v.sessionDown;
+    this.peakUp = v.peakUp;
+    this.peakDown = v.peakDown;
+    this.avgUp = v.avgUp;
+    this.avgDown = v.avgDown;
+    this.resetDay = v.resetDay;
+    this.todayUp = v.todayUp;
+    this.todayDown = v.todayDown;
+    this.updateDaily();
+  }
+
+  private updateDaily(): void {
+    const now = Date.now();
+    const days = this.dailyMonth ? new Date(now).getDate() : 7;
+    const points = TrafficStatsStore.recentDays(days, now);
+    const key = points.map((point: DailyPoint): string =>
+      point.dayKey + '/' + point.up + '/' + point.down).join('|');
+    if (key === this.dailyKey) { return; }
+    this.dailyKey = key;
+    this.dailyPoints = points;
+    let peak = new DailyPoint();
+    let up = 0;
+    let down = 0;
+    for (const point of points) {
+      up += point.up;
+      down += point.down;
+      if (point.up + point.down > peak.up + peak.down) { peak = point; }
+    }
+    this.dailyPeak = peak.up + peak.down;
+    const high = points.filter((point: DailyPoint): boolean => point.up + point.down > 0)
+      .sort((left: DailyPoint, right: DailyPoint): number => right.up + right.down - left.up - left.down)
+      .slice(0, this.dailyMonth ? 3 : 1)
+      .map((point: DailyPoint): string => point.dayKey.slice(5) + ' ' + this.formatBytes(point.up + point.down));
+    this.dailySummary = '上传 ' + this.formatBytes(up) + ' · 下载 ' + this.formatBytes(down)
+      + (high.length > 0 ? '\n用量最高 · ' + high.join('、') : '');
+  }
+
+  private dailyKey: string = '';
+
+  @Builder
+  DailyTrafficCard() {
+    Column({ space: 10 }) {
+      Row({ space: 6 }) {
+        Text('每日流量').fontSize(14).fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+        Button('近 7 天').height(36).fontSize(12)
+          .accessibilityText(this.dailyMonth ? '近 7 天' : '近 7 天，已选中')
+          .onClick((): void => { this.dailyMonth = false; this.updateDaily(); })
+        Button('本月').height(36).fontSize(12)
+          .accessibilityText(this.dailyMonth ? '本月，已选中' : '本月')
+          .onClick((): void => { this.dailyMonth = true; this.updateDaily(); })
+      }.width('100%')
+      Text(this.dailySummary).fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .width('100%')
+      ForEach(this.dailyPoints, (point: DailyPoint) => {
+        Row({ space: 8 }) {
+          Text(point.dayKey.slice(5)).fontSize(11).width(42)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          Row() {
+            Row() {
+              Row().height(8).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+                .width((point.down / Math.max(1, point.up + point.down) * 100) + '%')
+              Row().height(8).backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+                .width((point.up / Math.max(1, point.up + point.down) * 100) + '%')
+            }.width(((point.up + point.down) / Math.max(1, this.dailyPeak) * 100) + '%')
+          }.borderRadius(4).clip(true).height(8).layoutWeight(1)
+            .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+          Text(this.formatBytes(point.up + point.down)).fontSize(11).width(70).textAlign(TextAlign.End)
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        }.width('100%').accessibilityText(point.dayKey + '，上传 ' + this.formatBytes(point.up)
+          + '，下载 ' + this.formatBytes(point.down))
+      }, (point: DailyPoint): string => point.dayKey + '/' + point.up + '/' + point.down + '/' + this.dailyPeak)
+    }
+    .width('100%').padding(TunBoxGeometry.cardPaddingLarge)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+  }
+
+  private startTick(): void {
+    if (this.tickToken >= 0) {
+      return;
+    }
+    this.tickToken = UnifiedScheduler.every((): void => { this.tick(); }, TICK_MS);
+  }
+
+  private stopTick(): void {
+    if (this.tickToken >= 0) {
+      UnifiedScheduler.clear(this.tickToken);
+      this.tickToken = -1;
+    }
+  }
+
+  /** 每秒：曲线推点 + 读快照 + 运行时间 + 周期性取内存 */
+  private tick(): void {
+    if (!this.active || !this.pageMounted) { return; }
+    this.tickCount += 1;
+    const connected: boolean = this.orchestrator.state === ConnState.CONNECTED;
+    this.isConnected = connected;
+    // 记账（累计/按日/峰值/平均）由 TrafficStatsStore 的 App 级 tick 负责，这里只读。
+    this.upSpeed = this.orchestrator.traffic.uploadSpeed;
+    this.downSpeed = this.orchestrator.traffic.downloadSpeed;
+
+    this.pushRatePoints();
+    this.reloadStats();
+    this.updateUptime();
+
+    if (connected && !this.memoryBusy && this.tickCount % MEMORY_EVERY === 0) {
+      this.refreshMemory();
+    }
+    if (!connected) {
+      this.memoryText = '--';
+    }
+  }
+
+  private pushRatePoints(): void {
+    const ups: number[] = this.upPoints.slice();
+    const downs: number[] = this.downPoints.slice();
+    ups.push(this.upSpeed);
+    downs.push(this.downSpeed);
+    while (ups.length > RATE_POINTS) {
+      ups.shift();
+      downs.shift();
+    }
+    let upMax: number = 1;
+    let downMax: number = 1;
+    for (let i = 0; i < ups.length; i++) {
+      if (ups[i] > upMax) {
+        upMax = ups[i];
+      }
+      if (downs[i] > downMax) {
+        downMax = downs[i];
+      }
+    }
+    if (upMax > this.windowUpPeak) {
+      this.windowUpPeak = upMax;
+    }
+    if (downMax > this.windowDownPeak) {
+      this.windowDownPeak = downMax;
+    }
+    if (this.tickCount % 30 === 0 && this.upSpeed === 0 && this.downSpeed === 0) {
+      this.windowUpPeak = 1;
+      this.windowDownPeak = 1;
+    }
+    const nu: number[] = [];
+    const nd: number[] = [];
+    for (let i = 0; i < ups.length; i++) {
+      nu.push(Math.min(1, ups[i] / this.windowUpPeak));
+      nd.push(Math.min(1, downs[i] / this.windowDownPeak));
+    }
+    this.upPoints = nu;
+    this.downPoints = nd;
+  }
+
+  private updateUptime(): void {
+    if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.startedAt <= 0) {
+      this.uptimeText = '--:--:--';
+      return;
+    }
+    const secs: number = Math.max(0, Math.floor((Date.now() - this.orchestrator.startedAt) / 1000));
+    const h: string = `${Math.floor(secs / 3600)}`.padStart(2, '0');
+    const m: string = `${Math.floor((secs % 3600) / 60)}`.padStart(2, '0');
+    const s: string = `${secs % 60}`.padStart(2, '0');
+    this.uptimeText = `${h}:${m}:${s}`;
+  }
+
+  /**
+   * 内存占用：只显示扩展进程 PSS（含 SwapPss），不再对无限流 /memory 作普通 GET。
+   * 样本超过 15 秒失效；RSS 与 Go 堆分别保留在诊断报告，不与 PSS 混用。
+   */
+  private async refreshMemory(): Promise<void> {
+    if (this.memoryBusy) {
+      return;
+    }
+    this.memoryBusy = true;
+    try {
+      const kb: number = this.readProcRssKb();
+      this.memoryText = kb > 0 ? this.formatBytes(kb * 1024) : '--';
+    } catch (e) {
+      this.memoryText = '--';
+    } finally {
+      this.memoryBusy = false;
+    }
+  }
+
+  /** 读带时间戳的 PSS 样本；不可用返回负数。 */
+  private readProcRssKb(): number {
+    const ctx: Context = getContext(this) as Context;
+    const path: string = `${ctx.cacheDir}/vpn_mem.json`;
+    try {
+      const text: string = fs.readTextSync(path, { length: 4096 });
+      const kb: number = MemorySamplePolicy.bytes(text, Date.now()) / 1024;
+      if (!this.rssReadLogged) {
+        this.rssReadLogged = true;
+        AppLogger.info(TAG, `rss sample read ok: ${kb} kB from ${path}`);
+      }
+      return Number.isFinite(kb) && kb > 0 ? kb : -1;
+    } catch (e) {
+      if (!this.rssReadLogged) {
+        this.rssReadLogged = true;
+        AppLogger.warn(TAG, `rss sample unreadable at ${path}: ${AppLogger.errText(e)}`);
+      }
+      return -1;
+    }
+  }
+
+  private clearIpInfo(): void {
+    this.ipRequestId += 1;
+    this.ipQueuedTrigger = '';
+    this.ipText = '';
+    this.ipCountry = '';
+    this.ipFlag = '';
+    this.ipCity = '';
+    this.ipIsp = '';
+    this.ipAsn = '';
+    this.ipTimezone = '';
+    this.ipState = 0;
+  }
+
+  private async queryIp(trigger: string): Promise<void> {
+    if (!this.active || !this.pageMounted) { return; }
+    // 数据页只显示代理出口，未连接时不能把设备自身公网 IP 误显示成出口 IP。
+    if (this.orchestrator.state !== ConnState.CONNECTED) {
+      this.clearIpInfo();
+      return;
+    }
+    if (this.ipBusy) {
+      // 同一会话的 shown/bootstrap 共用在飞查询；只有换会话作废旧请求后才补一轮。
+      if (this.ipActiveRequestId !== this.ipRequestId) { this.ipQueuedTrigger = trigger; }
+      return;
+    }
+    const route = this.orchestrator.connectedRouteLabel();
+    this.exitRoute = route;
+    const requestId: number = ++this.ipRequestId;
+    this.ipActiveRequestId = requestId;
+    this.ipBusy = true;
+    this.ipState = 1;
+    try {
+      const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger, true,
+        (): boolean => this.active && this.pageMounted && requestId === this.ipRequestId
+          && this.orchestrator.connectedRouteLabel() === route, true);
+      if (requestId !== this.ipRequestId || this.orchestrator.connectedRouteLabel() !== route) {
+        return;
+      }
+      if (info.ip.length === 0) {
+        this.ipState = 3;
+        this.clearIpInfo();
+        this.ipState = 3;
+        return;
+      }
+      this.ipState = 2;
+      this.ipText = info.ip;
+      this.ipCountry = info.country;
+      this.ipFlag = countryCodeToFlag(info.countryCode);
+      this.ipCity = info.city;
+      this.ipIsp = info.isp;
+      this.ipAsn = info.asn;
+      this.ipTimezone = info.timezone;
+    } catch (e) {
+      if (requestId === this.ipRequestId) {
+        AppLogger.warn(TAG, `ip query failed: ${AppLogger.errText(e)}`);
+        this.ipState = 3;
+      }
+    } finally {
+      this.ipBusy = false;
+      if (this.active && this.pageMounted && this.ipQueuedTrigger.length > 0) {
+        const queued: string = this.ipQueuedTrigger;
+        this.ipQueuedTrigger = '';
+        this.queryIp(queued);
+      }
+    }
+  }
+
+  private formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) {
+      return '0 B';
+    }
+    const units: string[] = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value: number = bytes;
+    let idx: number = 0;
+    while (value >= 1024 && idx < units.length - 1) {
+      value = value / 1024;
+      idx += 1;
+    }
+    const fixed: string = idx === 0 ? `${Math.round(value)}` : value.toFixed(2);
+    return `${fixed} ${units[idx]}`;
+  }
+
+  private formatSpeed(bps: number): string {
+    return `${this.formatBytes(bps)}/s`;
+  }
+
+  /**
+   * 速率卡数值行的文本。**只能在 @Builder 内部调用**：在那里读到的 @State 才会登记成
+   * 该 Text 的依赖，数值变化才会重渲染。在调用处拼好字符串再当值参数传进 @Builder，
+   * 得到的是首帧快照（2026-11-12：峰值 / 平均 / 本次连接恒为 0 的根因）。
+   */
+  private trafficMetricText(kind: number): string {
+    if (kind === METRIC_PEAK) {
+      return `${this.formatSpeed(this.peakDown)} / ${this.formatSpeed(this.peakUp)}`;
+    }
+    if (kind === METRIC_AVG) {
+      return `${this.formatSpeed(this.avgDown)} / ${this.formatSpeed(this.avgUp)}`;
+    }
+    if (kind === METRIC_SESSION) {
+      return `↓ ${this.formatBytes(this.sessionDown)}   ↑ ${this.formatBytes(this.sessionUp)}`;
+    }
+    if (kind === METRIC_LIFETIME) {
+      return `↓ ${this.formatBytes(this.lifetimeDown)}   ↑ ${this.formatBytes(this.lifetimeUp)}`;
+    }
+    return `↓ ${this.formatBytes(this.todayDown)}   ↑ ${this.formatBytes(this.todayUp)}`;
+  }
+
+  private async testEntry(entry: ConnectivityEntry, revision: number = 0): Promise<void> {
+    if (revision === 0 && (this.testingAll || entry.state === ProbeState.TESTING)) { return; }
+    const marked: ConnectivityEntry[] = this.entries.slice();
+    for (let i = 0; i < marked.length; i++) {
+      if (marked[i].host === entry.host) {
+        marked[i].state = ProbeState.TESTING;
+      }
+    }
+    this.entries = marked;
+    const result: ProbeResult = await ConnectivityProbe.probe(entry.host, entry.kind);
+    if (!this.pageMounted || (revision !== 0 && revision !== this.testRevision)) { return; }
+    const next: ConnectivityEntry[] = this.entries.slice();
+    for (let i = 0; i < next.length; i++) {
+      if (next[i].host === entry.host) {
+        next[i].state = result.state;
+        next[i].delayMs = result.delayMs;
+        next[i].detail = result.detail;
+      }
+    }
+    this.entries = next;
+  }
+
+  private async testAll(): Promise<void> {
+    if (this.testingAll || this.entries.some((entry: ConnectivityEntry): boolean => entry.state === ProbeState.TESTING)) { return; }
+    const entries = this.entries.slice();
+    if (entries.length === 0) { return; }
+    const revision = ++this.testRevision;
+    this.testingAll = true;
+    this.testCancelling = false;
+    this.testDone = 0;
+    this.testTotal = entries.length;
+    let next = 0;
+    const work = async (): Promise<void> => {
+      while (next < entries.length && revision === this.testRevision) {
+        const entry = entries[next++];
+        await this.testEntry(entry, revision);
+        if (revision === this.testRevision) { this.testDone++; }
+      }
+    };
+    try {
+      const workers: Promise<void>[] = [];
+      for (let lane = 0; lane < Math.min(3, entries.length); lane++) { workers.push(work()); }
+      await Promise.all(workers);
+      if (this.pageMounted) {
+        promptAction.showToast({ message: revision === this.testRevision ? '连通性测试完成' : '已取消剩余测试' });
+      }
+    } finally {
+      this.testingAll = false;
+      this.testCancelling = false;
+    }
+  }
+
+  private cancelConnectivityBatch(): void {
+    if (!this.testingAll || this.testCancelling) { return; }
+    this.testCancelling = true;
+    this.testRevision++;
+    const entries = this.entries.slice();
+    for (const entry of entries) {
+      if (entry.state === ProbeState.TESTING) { entry.state = ProbeState.IDLE; }
+    }
+    this.entries = entries;
+  }
+
+  private async addHost(): Promise<void> {
+    const host: string = ConnectivityProbe.normalizeHost(this.hostInput);
+    if (host.length === 0) {
+      promptAction.showToast({ message: '请输入有效域名' });
+      return;
+    }
+    let exists: boolean = false;
+    for (let i = 0; i < this.entries.length; i++) {
+      if (this.entries[i].host === host) {
+        exists = true;
+      }
+    }
+    if (!exists) {
+      const e: ConnectivityEntry = new ConnectivityEntry();
+      e.host = host;
+      e.kind = ProbeKind.HTTPS;
+      this.entries = this.entries.concat([e]);
+      await this.persistHosts();
+    }
+    this.hostInput = '';
+    this.addingHost = false;
+  }
+
+  private async persistHosts(): Promise<void> {
+    const hosts: string[] = [];
+    for (let i = 0; i < this.entries.length; i++) {
+      hosts.push(this.entries[i].host);
+    }
+    await ConnectivityProbe.saveHosts(hosts);
+  }
+
+  private async removeHost(host: string): Promise<void> {
+    this.entries = this.entries.filter((x: ConnectivityEntry): boolean => x.host !== host);
+    await this.persistHosts();
+  }
+
+  /** 滚轮弹窗点「确定」后落盘清零日（1–28）。日子没变就什么都不做。 */
+  private async applyResetDay(day: number): Promise<void> {
+    if (day === this.resetDay) {
+      return;
+    }
+    await TrafficStatsStore.setResetDay(day);
+    this.reloadStats();
+    promptAction.showToast({ message: `每月 ${this.resetDay} 日 00:00 清零累计` });
+  }
+
+  private probeStateText(state: ProbeState): string {
+    if (state === ProbeState.TESTING) {
+      return '测试中…';
+    }
+    if (state === ProbeState.TIMEOUT) {
+      return '超时';
+    }
+    if (state === ProbeState.UNREACHABLE) {
+      return '不可达';
+    }
+    if (state === ProbeState.FAILED) {
+      return '失败';
+    }
+    if (state === ProbeState.IDLE) {
+      return '--';
+    }
+    return '';
+  }
+
+  private probeStateColor(state: ProbeState, delayMs: number): ResourceColor {
+    if (state === ProbeState.OK) {
+      if (delayMs < 0 || delayMs < 300) {
+        return TunBoxColors.success;
+      }
+      if (delayMs < 800) {
+        return TunBoxColors.warning;
+      }
+      return TunBoxColors.danger;
+    }
+    if (state === ProbeState.IDLE || state === ProbeState.TESTING) {
+      return TunBoxColors.textMutedFor(this.themeRevision);
+    }
+    return TunBoxColors.danger;
+  }
+
+  // ───────────────────────── 卡片 ─────────────────────────
+
+  @Builder
+  MetricRow(icon: Resource, label: string, value: string) {
+    Row({ space: 6 }) {
+      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+      Text(label)
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .maxLines(1)
+      Blank()
+      Text(value)
+        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .textAlign(TextAlign.End)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  /**
+   * 速率卡的数值行：版式与 MetricRow 相同，但数值按 kind 在这里现读 @State。
+   * MetricRow 的 value 是值参数，只在外层重建时才会换新，每秒变化的数值不能走它。
+   */
+  @Builder
+  TrafficMetricRow(icon: Resource, label: string, kind: number) {
+    Row({ space: 6 }) {
+      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+      Text(label)
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .maxLines(1)
+      Blank()
+      Text(this.trafficMetricText(kind))
+        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .textAlign(TextAlign.End)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  SpeedCard() {
+    Column({ space: 10 }) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Row({ space: 4 }) {
+            Image($r('app.media.ic_chevron_down')).width(12).height(12).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+            Text('下载').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          }
+          Text(this.formatSpeed(this.downSpeed))
+            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Column({ space: 2 }) {
+          Row({ space: 4 }) {
+            Image($r('app.media.ic_chevron_down'))
+              .width(12).height(12).fillColor(TunBoxColors.success)
+              .rotate({ angle: 180 })
+            Text('上传').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          }
+          Text(this.formatSpeed(this.upSpeed))
+            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      StatsRateChart({ upPoints: this.upPoints, downPoints: this.downPoints })
+
+      this.TrafficMetricRow($r('app.media.ic_bolt'), '峰值', METRIC_PEAK)
+      this.TrafficMetricRow($r('app.media.ic_sort'), '平均', METRIC_AVG)
+
+      Divider().color(TunBoxColors.cardBorder(this.themeRevision)).strokeWidth(1)
+
+      this.TrafficMetricRow($r('app.media.ic_swap'), '本次连接', METRIC_SESSION)
+      this.TrafficMetricRow($r('app.media.ic_doc'), '累计总量', METRIC_LIFETIME)
+      this.TrafficMetricRow($r('app.media.ic_globe'), '今日', METRIC_TODAY)
+
+      Text(`每月 ${this.resetDay} 日 00:00 自动清零累计（点按选择 1–28 日）`)
+        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .width('100%')
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .onClick((): void => { this.resetDayDialog.open(); })
+    }
+    .width('100%')
+    .padding(TunBoxGeometry.cardPaddingLarge)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .clip(true)
+  }
+
+  /** 内存占用 / 运行时间：两张独立卡片（2026-10-28 用户要求改成卡片 + 加图标） */
+  @Builder
+  GridCard() {
+    Row({ space: 12 }) {
+      Column({ space: 6 }) {
+        Row({ space: 5 }) {
+          Image($r('app.media.ic_memory')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          Text('内存占用')
+            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        Text(this.memoryText)
+          .fontSize(20).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .padding(14)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .borderRadius(TunBoxGeometry.cardRadius)
+      .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+
+      Column({ space: 6 }) {
+        Row({ space: 5 }) {
+          Image($r('app.media.ic_clock')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          Text('运行时间')
+            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        Text(this.uptimeText)
+          .fontSize(20).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .padding(14)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .borderRadius(TunBoxGeometry.cardRadius)
+      .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+
+  @Builder
+  IpCard() {
+    Column({ space: 8 }) {
+      Row({ space: 6 }) {
+        Image($r('app.media.ic_globe')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Text('出口 IP')
+          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Blank()
+        if (this.ipFlag.length > 0) {
+          Text(this.ipFlag).fontSize(16).margin({ right: 6 })
+        }
+        Text(this.ipState === 1 ? '获取中…'
+          : (this.ipState === 3 ? '获取失败，点按重试'
+            : (this.ipText.length > 0 ? this.ipText : '--')))
+          .fontSize(12)
+          .fontColor(this.ipState === 3 ? TunBoxColors.danger
+            : (this.ipState === 1 ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision)))
+          .fontFamily('monospace')
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .onClick((): void => { this.queryIp('user-retry'); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.isConnected && this.exitRoute.length > 0) {
+        Text('当前线路 · ' + this.exitRoute)
+          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      }
+      if (this.ipState === 2) {
+        this.MetricRow($r('app.media.ic_globe'), '国家/地区',
+          this.ipCountry.length > 0 ? this.ipCountry : '--')
+        this.MetricRow($r('app.media.ic_globe'), '城市',
+          this.ipCity.length > 0 ? this.ipCity : '--')
+        this.MetricRow($r('app.media.ic_globe'), 'ISP',
+          this.ipIsp.length > 0 ? this.ipIsp : '--')
+        this.MetricRow($r('app.media.ic_globe'), 'ASN',
+          this.ipAsn.length > 0 ? this.ipAsn : '--')
+        this.MetricRow($r('app.media.ic_globe'), '时区',
+          this.ipTimezone.length > 0 ? this.ipTimezone : '--')
+      } else {
+        Text(this.ipState === 3 ? '未取得出口信息（节点可能不可用，或查询被限流）'
+          : (this.isConnected ? '正在通过隧道查询出口信息…' : '连接后显示出口信息'))
+          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          .width('100%')
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .width('100%')
+    .padding(TunBoxGeometry.cardPaddingLarge)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .clip(true)
+  }
+
+  @Builder
+  ConnectivityRow(entry: ConnectivityEntry) {
+    Row({ space: 10 }) {
+      Circle({ width: 7, height: 7 })
+        .fill(this.probeStateColor(entry.state, entry.delayMs))
+      Text(entry.host)
+        .fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Text(entry.state === ProbeState.OK
+        ? (entry.delayMs >= 0 ? `${entry.delayMs} ms` : '通')
+        : this.probeStateText(entry.state))
+        .fontSize(12).fontWeight(FontWeight.Medium)
+        .fontColor(this.probeStateColor(entry.state, entry.delayMs))
+        .flexShrink(0)
+    }
+    .width('100%')
+    .height(40)
+    .padding({ left: 12, right: 12 })
+    .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+    .borderRadius(12)
+    .alignItems(VerticalAlign.Center)
+    .onClick((): void => { this.testEntry(entry); })
+  }
+
+  @Builder
+  DeleteAction(host: string) {
+    Row() {
+      Image($r('app.media.ic_delete')).width(18).height(18).fillColor(TunBoxColors.danger)
+    }
+    .width(64)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(TunBoxColors.dangerLight)
+    .onClick((): void => { this.removeHost(host); })
+  }
+
+  @Builder
+  ConnectivityCard() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Image($r('app.media.ic_shield')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Text('连通性')
+          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Blank()
+        Row({ space: 4 }) {
+          if (this.testingAll) {
+            LoadingProgress().width(12).height(12).color(TunBoxColors.primaryFor(this.themeRevision))
+          } else {
+            Image($r('app.media.ic_bolt')).width(13).height(13).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          }
+          Text(this.testCancelling ? '取消中…' : this.testingAll ? `取消 ${this.testDone}/${this.testTotal}` : '全部测试')
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+        }
+        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .borderRadius(TunBoxGeometry.pillRadius)
+        .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+        .onClick((): void => { if (this.testingAll) { this.cancelConnectivityBatch(); } else { this.testAll(); } })
+
+        Row({ space: 4 }) {
+          Image($r('app.media.ic_plus')).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+          Text('添加').fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        }
+        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .borderRadius(TunBoxGeometry.pillRadius)
+        .backgroundColor(TunBoxColors.chipBg(this.themeRevision))
+        .onClick((): void => { this.addingHost = !this.addingHost; })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.addingHost) {
+        Row({ space: 8 }) {
+          TextInput({ placeholder: 'example.com 或 https://example.com/path' })
+            .height(36)
+            .layoutWeight(1)
+            .fontSize(12)
+            .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+            .borderRadius(10)
+            .onChange((v: string): void => { this.hostInput = v; })
+            .onSubmit((_key: EnterKeyType): void => { this.addHost(); })
+          Text('确定')
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+            .borderRadius(10)
+            .onClick((): void => { this.addHost(); })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        // 「添加」输入行：淡入 + 轻落，收起原路返回（原来是直接弹出/消失，下面的列表跟着跳一下）
+        .transition(TunBoxMotion.revealDown())
+      }
+
+      if (this.entries.length > 0) {
+        List({ space: 8 }) {
+          ForEach(this.entries, (entry: ConnectivityEntry) => {
+            ListItem() {
+              this.ConnectivityRow(entry)
+            }
+            .swipeAction({ end: this.DeleteAction(entry.host) })
+          }, (entry: ConnectivityEntry) => `${entry.host}|${entry.state}|${entry.delayMs}`)
+        }
+        .width('100%')
+        .height(Math.min(this.entries.length * 48, 240))
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
+      } else {
+        Text('暂无目标，点「添加」输入域名')
+          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+      }
+
+      Text('TCP 直连目标 443；HTTP/HTTPS 在代理运行时经本机代理端口。点按单项重测，左滑删除。')
+        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .width('100%')
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding(TunBoxGeometry.cardPaddingLarge)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .clip(true)
+  }
+
+  build() {
+    // 2026-10-30：顶栏改成浮层玻璃（内容从它下面滚过去时渐变模糊，而不是被硬切），
+    // 所以根节点从 Column 换成 Stack：Scroll 铺满、顶栏最后画（在最上层）。
+    Stack({ alignContent: Alignment.Top }) {
+      Scroll() {
+        Column({ space: 14 }) {
+          this.SpeedCard()
+          this.DailyTrafficCard()
+          this.GridCard()
+          this.IpCard()
+          this.ConnectivityCard()
+        }
+        .width('100%')
+        .padding({
+          left: TunBoxGeometry.pagePadding,
+          right: TunBoxGeometry.pagePadding,
+          top: TunBoxGeometry.headerReserve(),
+          bottom: TunBoxGeometry.dockClearance()
+        })
+      }
+      .edgeEffect(EdgeEffect.Spring)
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
+
+      TopNavBar({ title: '数据' })
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

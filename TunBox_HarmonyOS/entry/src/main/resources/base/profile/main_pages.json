@@ -1,0 +1,26 @@
+{
+  "src": [
+    "pages/MainPage",
+    "pages/NodeEditPage",
+    "pages/NodeDetailsPage",
+    "pages/NodeSelectionPage",
+    "pages/RulesPage",
+    "pages/SettingsPage",
+    "pages/AppRoutingPage",
+    "pages/SiteRoutingPage",
+    "pages/ProxyChainPage",
+    "pages/ConnectionsPage",
+    "pages/RouteLogsPage",
+    "pages/FeatureModulesPage",
+    "pages/FeatureModulePresetsPage",
+    "pages/FeatureModuleImportPage",
+    "pages/AdLogsPage",
+    "pages/BackupPage",
+    "pages/ProfileEditorPage",
+    "pages/SubscriptionRulesPage",
+    "pages/SubscriptionPreviewPage",
+    "pages/ProfileHistoryPage",
+    "pages/DnsQueryPage",
+    "pages/FormCardEditPage"
+  ]
+}

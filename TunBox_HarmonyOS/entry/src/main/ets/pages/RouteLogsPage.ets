@@ -1,0 +1,437 @@
+import { promptAction } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { TopNavBar } from '../components/TopNavBar';
+import { RouteLogRows } from '../components/RouteLogRows';
+import { RouteLogCapture } from '../commons/services/RouteLogCapture';
+import { RouteLogRecord } from '../commons/services/RouteLogRecord';
+import { ActiveRuleInspector } from '../commons/services/ActiveRuleInspector';
+import { SiteRoutingPolicy } from '../commons/services/SiteRoutingPolicy';
+import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
+import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
+import { TunBoxTextColors } from '../theme/TextColors';
+
+@Entry
+@Component
+struct RouteLogsPage {
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  @StorageLink('route_log_minutes') private remainingMinutes: number = 0;
+  @State private phase: string = 'idle';
+  @State private logFailure: string = '';
+  @State private recording: boolean = false;
+  @State private keyword: string = '';
+  @State private selectedApp: string = '';
+  @State private apps: string[] = [];
+  @State private count: number = 0;
+  @State private hasRecords: boolean = false;
+  @State private allCaptures: boolean = false;
+  @State private omitted: number = 0;
+  @State private newestFirst: boolean = true;
+  @State private routeFilter: string = '';
+  private exporting: boolean = false;
+  private rowActionsOpen: boolean = false;
+  private readonly capture: RouteLogCapture = RouteLogCapture.instance();
+  private readonly results: RouteLogRows<RouteLogRecord> = new RouteLogRows<RouteLogRecord>();
+  private flushTimer: number = -1;
+  private readonly listener: () => void = (): void => this.scheduleRefresh();
+
+  onPageShow(): void {
+    this.capture.addListener(this.listener);
+    this.capture.refresh();
+    this.refresh();
+  }
+
+  onPageHide(): void { this.detach(); }
+  aboutToDisappear(): void { this.detach(); }
+
+  private detach(): void {
+    this.capture.removeListener(this.listener);
+    if (this.flushTimer >= 0) { clearTimeout(this.flushTimer); this.flushTimer = -1; }
+  }
+
+  private scheduleRefresh(): void {
+    if (this.flushTimer >= 0) { return; }
+    this.flushTimer = setTimeout((): void => {
+      this.flushTimer = -1;
+      this.refresh();
+    }, 180);
+  }
+
+  private refresh(): void {
+    const rows = this.capture.snapshot(this.allCaptures);
+    const apps = Array.from(new Set(rows.map((row: RouteLogRecord): string => row.app)
+      .filter((app: string): boolean => app.length > 0))).sort();
+    if (this.apps.join('\n') !== apps.join('\n')) { this.apps = apps; }
+    if (this.selectedApp.length > 0 && !apps.includes(this.selectedApp)) { this.selectedApp = ''; }
+    const filtered = this.filteredRows(rows);
+    this.results.replace(filtered);
+    this.count = filtered.length;
+    this.hasRecords = this.capture.hasRows();
+    this.omitted = this.capture.omittedCount(this.allCaptures);
+    this.recording = this.capture.enabled();
+    this.phase = this.capture.phase();
+    this.logFailure = this.capture.failureReason();
+  }
+
+  private filteredRows(rows: RouteLogRecord[]): RouteLogRecord[] {
+    const key = this.keyword.trim().toLowerCase();
+    const filtered = rows.filter((row: RouteLogRecord): boolean =>
+      row.interrupted || (this.selectedApp.length === 0 || this.selectedApp === row.app)
+        && (this.routeFilter.length === 0 || this.routeFilter === this.routeKind(row))
+        && row.destination.toLowerCase().includes(key));
+    return this.newestFirst ? filtered : filtered.reverse();
+  }
+
+  private async exportLogs(raw: boolean = false): Promise<void> {
+    if (this.exporting) { return; }
+    const rows = this.filteredRows(this.capture.snapshot(this.allCaptures));
+    if (rows.length === 0) {
+      promptAction.showToast({ message: '当前筛选没有可导出的记录' });
+      return;
+    }
+    let index = 0;
+    const targets = new Map<string, number>();
+    const lines = rows.map((row: RouteLogRecord): string => {
+      if (!raw) {
+        if (row.interrupted) { return '采集中断，期间记录可能缺失'; }
+        if (!targets.has(row.destination)) { targets.set(row.destination, ++index); }
+        const transport = row.network.toLowerCase() === 'udp' ? 'UDP' : 'TCP';
+        return `目标 ${targets.get(row.destination)} · ${transport} · ${this.routeLabel(row)}`;
+      }
+      return row.interrupted
+      ? `${new Date(row.receivedAt).toISOString()} · 采集中断，期间记录可能缺失`
+      : `${new Date(row.receivedAt).toISOString()} · ${row.network} · ${row.destination} · ${this.routeLabel(row)} · ${row.route}`
+        + (row.rule.length > 0 ? ` · 规则 ${row.rule}` : '')
+        + (row.app.length > 0 ? ` · 来源 ${row.app}` : '');
+    });
+    this.exporting = true;
+    try {
+      if (raw) {
+        const result = await promptAction.showDialog({
+          title: '导出原始日志',
+          message: '文件包含实际访问地址、应用、出口和记录时间。请检查接收方后再分享。',
+          buttons: [{ text: '取消', color: $r('app.color.ui_text_secondary') },
+            { text: '导出原始日志', color: $r('app.color.ui_text_blue') }]
+        });
+        if (result.index !== 1) { return; }
+      }
+      const dialog = new picker.DocumentViewPicker(getContext(this) as Context);
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [raw ? `TunboxSub-route-logs-${Date.now()}.txt` : 'TunboxSub-route-logs-redacted.txt'];
+      options.fileSuffixChoices = ['实时日志|.txt'];
+      const uris = await dialog.save(options);
+      if (uris.length === 0) { return; }
+      const file = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        const bytes = new util.TextEncoder().encodeInto(lines.join('\n') + '\n');
+        if (await fs.write(file.fd, bytes.buffer) !== bytes.byteLength) { throw new Error('Incomplete log export'); }
+      } finally {
+        await fs.close(file);
+      }
+      promptAction.showToast({ message: `已导出 ${rows.length} 条日志` });
+    } catch (_error) {
+      promptAction.showToast({ message: '日志导出失败，请重试' });
+    } finally {
+      this.exporting = false;
+    }
+  }
+
+  private toggle(): void {
+    if (this.capture.enabled()) {
+      this.capture.stop();
+    } else {
+      this.allCaptures = false;
+      this.capture.start(getContext(this) as Context);
+    }
+    this.refresh();
+  }
+
+  private statusText(): string {
+    if (this.phase === 'open') { return '正在记录 · 切到其他应用后仍会记录'; }
+    if (!this.recording && this.capture.timedOut()) { return '已自动停止 · 本次记录已保留'; }
+    if (this.phase === 'connecting') { return '正在连接日志流…'; }
+    if (this.phase === 'waiting') { return '等待 VPN 连接'; }
+    if (this.phase === 'paused') { return 'VPN 已断开，日志已暂停'; }
+    if (this.phase === 'retrying') {
+      if (this.logFailure === 'controller') { return '内核暂未响应，正在重试…'; }
+      if (this.logFailure === 'handshake') { return '日志连接未建立，正在重试…'; }
+      return '采集中断，正在重连…';
+    }
+    return '日志已关闭';
+  }
+
+  private routeKind(row: RouteLogRecord): string {
+    if (row.failed) { return 'failed'; }
+    if (row.route === 'DIRECT' || row.route.endsWith('[DIRECT]')) { return 'direct'; }
+    if (row.route === 'REJECT' || row.route.endsWith('[REJECT]')
+      || row.route === 'REJECT-DROP' || row.route.endsWith('[REJECT-DROP]')) { return 'blocked'; }
+    return 'proxy';
+  }
+
+  private routeLabel(row: RouteLogRecord): string {
+    switch (this.routeKind(row)) {
+      case 'failed': return '连接失败';
+      case 'direct': return '直连';
+      case 'blocked': return '已拦截';
+      default: return row.route === 'GLOBAL' ? '全局代理' : '代理';
+    }
+  }
+
+  private timeLabel(ms: number): string {
+    const date = new Date(ms);
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
+  }
+
+  private appOptions(): SelectOption[] {
+    return ['全部应用'].concat(this.apps).map((app: string): SelectOption => ({ value: app }));
+  }
+
+  private setRouteFilter(value: string): void {
+    this.routeFilter = value;
+    this.refresh();
+  }
+
+  private destinationDomain(destination: string): string {
+    const host = SiteRoutingPolicy.normalize(destination.replace(/:\d+$/, ''));
+    return SiteRoutingPolicy.domainError(host).length === 0 ? host : '';
+  }
+
+  private async copyDestination(value: string): Promise<void> {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, value);
+      await pasteboard.getSystemPasteboard().setData(data);
+      promptAction.showToast({ message: '已复制' });
+    } catch (_error) {
+      promptAction.showToast({ message: '复制失败，请重试' });
+    }
+  }
+
+  private async openRowActions(row: RouteLogRecord): Promise<void> {
+    if (this.rowActionsOpen || row.destination.length === 0) { return; }
+    this.rowActionsOpen = true;
+    const domain = this.destinationDomain(row.destination);
+    const profileId = row.profileId || ProfileRepository.currentId();
+    const canEdit = domain.length > 0 && profileId.length > 0 && ProfileRepository.exists(profileId);
+    const menu: promptAction.ActionMenuOptions = {
+      title: domain || row.destination,
+      buttons: [{ text: domain.length > 0 ? '复制域名' : '复制地址', color: $r('app.color.ui_text_blue') }]
+    };
+    if (canEdit) {
+      menu.buttons.push({ text: row.profileId.length > 0 ? '编辑此域名的规则' : '编辑当前订阅的域名规则',
+        color: $r('app.color.ui_text_blue') });
+    }
+    const detailsIndex = menu.buttons.length;
+    menu.buttons.push({ text: '查看这条命中的详情', color: $r('app.color.ui_text_blue') });
+    try {
+      const reply = await promptAction.showActionMenu(menu);
+      if (reply.index === 0) { await this.copyDestination(domain || row.destination); }
+      if (reply.index === detailsIndex) {
+        await promptAction.showDialog({
+          title: domain || row.destination,
+          message: await ActiveRuleInspector.observed(row),
+          buttons: [{ text: '关闭', color: $r('app.color.ui_text_blue') }]
+        });
+      }
+      if (reply.index === 1 && canEdit) {
+        try {
+          await this.getUIContext().getRouter().pushUrl({
+            url: 'pages/SubscriptionRulesPage', params: { profileId: profileId, initialDomain: domain }
+          });
+        } catch (_error) {
+          promptAction.showToast({ message: '无法打开规则编辑，请重试' });
+        }
+      }
+    } catch (_dismissed) {
+      // Cancel leaves the live log unchanged.
+    } finally {
+      this.rowActionsOpen = false;
+    }
+  }
+
+  @Builder
+  SortMenu() {
+    Menu() {
+      MenuItem({ content: '最新在前' }).selectIcon(true).selected(this.newestFirst)
+        .onClick((): void => { this.newestFirst = true; this.refresh(); })
+      MenuItem({ content: '最早在前' }).selectIcon(true).selected(!this.newestFirst)
+        .onClick((): void => { this.newestFirst = false; this.refresh(); })
+    }
+  }
+
+  @Builder
+  FilterMenu() {
+    Menu() {
+      MenuItem({ content: '全部连接' }).selectIcon(true).selected(this.routeFilter === '')
+        .onClick((): void => this.setRouteFilter(''))
+      MenuItem({ content: '代理' }).selectIcon(true).selected(this.routeFilter === 'proxy')
+        .onClick((): void => this.setRouteFilter('proxy'))
+      MenuItem({ content: '直连' }).selectIcon(true).selected(this.routeFilter === 'direct')
+        .onClick((): void => this.setRouteFilter('direct'))
+      MenuItem({ content: '已拦截' }).selectIcon(true).selected(this.routeFilter === 'blocked')
+        .onClick((): void => this.setRouteFilter('blocked'))
+      MenuItem({ content: '连接失败' }).selectIcon(true).selected(this.routeFilter === 'failed')
+        .onClick((): void => this.setRouteFilter('failed'))
+    }
+  }
+
+  @Builder
+  LogMenu() {
+    Menu() {
+      MenuItem({ content: this.recording ? '停止日志记录' : '启用日志记录' })
+        .onClick((): void => this.toggle())
+      MenuItem({ content: '清空日志' }).enabled(this.hasRecords)
+        .onClick((): void => { this.capture.clear(); this.refresh(); })
+      MenuItem({ content: '导出脱敏日志' }).enabled(this.count > 0)
+        .onClick((): void => { this.exportLogs(); })
+      MenuItem({ content: '导出原始日志' }).enabled(this.count > 0)
+        .onClick((): void => { this.exportLogs(true); })
+      MenuItem({ content: '排序', builder: this.SortMenu })
+      MenuItem({ content: '筛选', builder: this.FilterMenu })
+    }
+  }
+
+  @Builder
+  CaptureScopeButton(title: string, all: boolean) {
+    Button(title, { type: ButtonType.Normal }).height(30).fontSize(12)
+      .padding({ left: 12, right: 12 }).borderRadius(10)
+      .fontColor(this.allCaptures === all ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+        : TunBoxTextColors.secondaryFor(this.themeRevision))
+      .backgroundColor(this.allCaptures === all ? TunBoxColors.primaryFor(this.themeRevision)
+        : TunBoxColors.surfaceCard(this.themeRevision))
+      .accessibilityText(title + '记录')
+      .onClick((): void => {
+        if (this.allCaptures !== all) {
+          this.allCaptures = all;
+          this.refresh();
+        }
+      })
+  }
+
+  @Builder
+  LogRow(row: RouteLogRecord) {
+    Column({ space: 5 }) {
+      Row({ space: 8 }) {
+        Text(row.destination)
+          .fontSize(14).fontWeight(FontWeight.Medium).layoutWeight(1)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Text(this.routeLabel(row))
+          .fontSize(11).fontWeight(FontWeight.Medium)
+          .fontColor(row.failed ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision))
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Text(row.route === 'GLOBAL' ? '节点未确认' : row.route)
+        .fontSize(12).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).width('100%')
+      Text(`${this.timeLabel(row.receivedAt)} · ${row.network}${row.app.length > 0 ? ' · ' + row.app : ''}`)
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      if (row.rule.length > 0) {
+        Text(row.rule).fontSize(11)
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      }
+    }
+    .width('100%').padding(12).borderRadius(TunBoxGeometry.cardRadius)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .gesture(LongPressGesture().onAction((): void => { this.openRowActions(row); }))
+  }
+
+  @Builder
+  LogFeed() {
+    TextInput({ text: this.keyword, placeholder: '筛选域名或 IP' })
+      .height(40).width('100%').fontSize(13)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      .onChange((value: string): void => { this.keyword = value; this.refresh(); })
+    Row() {
+      if (this.apps.length > 0) {
+        Select(this.appOptions())
+          .selected(this.selectedApp.length === 0 ? 0 : this.apps.indexOf(this.selectedApp) + 1)
+          .value(this.selectedApp || '全部应用')
+          .accessibilityText('按应用筛选')
+          .onSelect((index: number): void => {
+            this.selectedApp = index > 0 ? this.apps[index - 1] : '';
+            this.refresh();
+          })
+      }
+      if (this.routeFilter.length > 0) {
+        Button('清除出站筛选').fontSize(11).height(30)
+          .onClick((): void => this.setRouteFilter(''))
+      }
+      Blank()
+      Text(this.omitted > 0 ? `${this.count} 条 · 已移除最早 ${this.omitted} 条` : `${this.count} 条`)
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+    }.width('100%')
+
+    if (this.count > 0) {
+      List({ space: 6 }) {
+        LazyForEach(this.results, (row: RouteLogRecord) => {
+          ListItem() {
+            if (row.interrupted) {
+              Text(this.timeLabel(row.receivedAt) + ' · 采集中断，期间记录可能缺失')
+                .width('100%').padding(10).fontSize(12)
+                .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            } else {
+              this.LogRow(row)
+            }
+          }
+        }, (row: RouteLogRecord): string => `${row.id}|${row.route}`)
+      }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
+    } else {
+      Text(this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0
+        ? '没有符合筛选条件的记录'
+        : this.recording ? '暂无经过 TunboxSub 的新连接'
+          : this.allCaptures ? '暂无日志记录' : '本次没有记录')
+        .width('100%').textAlign(TextAlign.Center).padding({ top: 30 }).fontSize(13)
+        .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Top }) {
+      Column()
+        .width('100%').height('100%')
+        .linearGradient({ angle: 180,
+          colors: [[TunBoxColors.bgGradientStart(this.themeRevision), 0.0],
+            [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]] })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+
+      Column() {
+        TopNavBar({ title: '实时日志', hasBack: true }) {
+          Row({ space: 6 }) {
+            Button(this.recording ? '停止记录' : '启用日志')
+              .fontSize(12).height(34).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+              .onClick((): void => this.toggle())
+            Button({ type: ButtonType.Circle }) {
+              Image($r('app.media.ic_more')).width(18).height(18)
+                .fillColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            }
+            .width(36).height(36).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+            .accessibilityText('更多日志操作')
+            .bindMenu(this.LogMenu)
+          }
+        }
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text(this.recording && this.remainingMinutes > 0
+              ? this.statusText() + ' · 剩余 ' + this.remainingMinutes + ' 分钟' : this.statusText())
+              .layoutWeight(1).fontSize(11)
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            if (this.phase === 'retrying') {
+              Button('立即重连').fontSize(11).height(30).onClick((): void => this.capture.refresh())
+            }
+          }.width('100%')
+
+          Row({ space: 7 }) {
+            this.CaptureScopeButton('本次', false)
+            this.CaptureScopeButton('全部', true)
+          }.width('100%')
+
+          this.LogFeed()
+
+        }
+        .width('100%').layoutWeight(1)
+        .padding({ left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding, top: 8, bottom: 16 })
+      }
+      .width('100%').height('100%')
+    }
+    .width('100%').height('100%')
+  }
+}

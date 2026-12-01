@@ -1,0 +1,883 @@
+import { promptAction } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
+import { TopNavBar } from '../components/TopNavBar';
+import { RouteLogRows } from '../components/RouteLogRows';
+import { FeatureModuleSetting } from '../commons/models/AppSettings';
+import { FeatureModule, FeatureModules } from '../commons/services/FeatureModules';
+import { LogAdCollectionEntry, LogAdRuleChange, RouteLogAdRules } from '../commons/services/RouteLogAdRules';
+import { RouteLogCapture } from '../commons/services/RouteLogCapture';
+import { RouteLogRecord } from '../commons/services/RouteLogRecord';
+import { SettingsService } from '../commons/services/SettingsService';
+import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
+import { TunBoxTextColors } from '../theme/TextColors';
+
+class LogAdModuleOption {
+  id: string = '';
+  title: string = '';
+  active: boolean = false;
+}
+
+class AdLogMark {
+  id: number = 0;
+  captureId: number = 0;
+  time: number = 0;
+  label: string = '';
+}
+
+class AdLogGroup {
+  readonly domain: string;
+  readonly latest: RouteLogRecord;
+  direct: number = 0;
+  blocked: number = 0;
+  failed: number = 0;
+  proxy: number = 0;
+
+  constructor(domain: string, latest: RouteLogRecord) {
+    this.domain = domain;
+    this.latest = latest;
+  }
+
+  count(): number { return this.direct + this.blocked + this.failed + this.proxy; }
+
+  add(route: string): void {
+    switch (route) {
+      case 'direct': this.direct++; break;
+      case 'blocked': this.blocked++; break;
+      case 'failed': this.failed++; break;
+      default: this.proxy++;
+    }
+  }
+
+  summary(): string {
+    const labels: string[] = [];
+    if (this.direct > 0) { labels.push('直连 ' + this.direct); }
+    if (this.blocked > 0) { labels.push('拦截 ' + this.blocked); }
+    if (this.failed > 0) { labels.push('失败 ' + this.failed); }
+    if (this.proxy > 0) { labels.push('代理 ' + this.proxy); }
+    return labels.join(' · ');
+  }
+}
+
+const adCapture = new RouteLogCapture('ad_log_minutes');
+const MARK_BEFORE_MS = 20000;
+const MARK_AFTER_MS = 10000;
+let adMarks: AdLogMark[] = [];
+let lastAdMarkId = 0;
+
+@Entry
+@Component
+struct AdLogsPage {
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  @StorageLink('ad_log_minutes') private remainingMinutes: number = 0;
+  @StorageLink('feature_rule_apply_status') private applyStatus: string = '';
+  @State private phase: string = 'idle';
+  @State private logFailure: string = '';
+  @State private recording: boolean = false;
+  @State private keyword: string = '';
+  @State private selectedApp: string = '';
+  @State private apps: string[] = [];
+  @State private count: number = 0;
+  @State private domainCount: number = 0;
+  @State private hasRecords: boolean = false;
+  @State private canMark: boolean = false;
+  @State private allCaptures: boolean = false;
+  @State private routeFilter: string = '';
+  @State private adDomain: string = '';
+  @State private adModules: LogAdModuleOption[] = [];
+  @State private adModuleIndex: number = 0;
+  @State private adBusy: boolean = false;
+  @State private adNotice: string = '';
+  @State private adUndo: LogAdRuleChange | null = null;
+  @State private suspectedOnly: boolean = true;
+  @State private addedView: boolean = false;
+  @State private collectionLoading: boolean = false;
+  @State private collectionCount: number = 0;
+  @State private collectionQuery: string = '';
+  @State private selectingModule: boolean = false;
+  @State private moduleDomains: string[] = [];
+  @State private moduleTitle: string = '';
+  @State private marks: AdLogMark[] = [];
+  @State private selectedMarkId: number = 0;
+  @State private detailDomain: string = '';
+  @State private pendingApplyDestination: string = '';
+  private collection: LogAdCollectionEntry[] = [];
+  private readonly capture: RouteLogCapture = adCapture;
+  private readonly results: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
+  private readonly addedRows: RouteLogRows<LogAdCollectionEntry> = new RouteLogRows<LogAdCollectionEntry>();
+  private flushTimer: number = -1;
+  private readonly listener: () => void = (): void => this.scheduleRefresh();
+
+  onPageShow(): void {
+    this.marks = adMarks.slice();
+    this.capture.addListener(this.listener);
+    this.capture.refresh();
+    this.refresh();
+    if (this.addedView) { this.loadAdCollection(); }
+  }
+
+  onPageHide(): void { this.detach(); }
+  aboutToDisappear(): void { this.detach(); }
+
+  private detach(): void {
+    this.capture.removeListener(this.listener);
+    if (this.flushTimer >= 0) { clearTimeout(this.flushTimer); this.flushTimer = -1; }
+  }
+
+  private scheduleRefresh(): void {
+    if (this.flushTimer >= 0) { return; }
+    this.flushTimer = setTimeout((): void => {
+      this.flushTimer = -1;
+      this.refresh();
+    }, 180);
+  }
+
+  private refresh(): void {
+    const mark = this.selectedMark();
+    const snapshot = this.capture.snapshot(this.allCaptures || mark !== undefined);
+    const rows = mark === undefined ? snapshot : snapshot.filter((row: RouteLogRecord): boolean =>
+      row.captureId === mark.captureId && row.receivedAt >= mark.time - MARK_BEFORE_MS
+        && row.receivedAt <= mark.time + MARK_AFTER_MS);
+    const apps = Array.from(new Set(rows.map((row: RouteLogRecord): string => row.app)
+      .filter((app: string): boolean => app.length > 0))).sort();
+    if (this.apps.join('\n') !== apps.join('\n')) { this.apps = apps; }
+    if (this.selectedApp.length > 0 && !apps.includes(this.selectedApp)) { this.selectedApp = ''; }
+    const filtered = this.filteredRows(rows);
+    this.results.replace(filtered);
+    this.count = filtered.length;
+    this.domainCount = filtered.filter((group: AdLogGroup): boolean => !group.latest.interrupted).length;
+    this.hasRecords = this.capture.hasRows();
+    this.recording = this.capture.enabled();
+    this.canMark = this.recording || this.capture.hasCurrentRows();
+    this.phase = this.capture.phase();
+    this.logFailure = this.capture.failureReason();
+  }
+
+  private filteredRows(rows: RouteLogRecord[]): AdLogGroup[] {
+    const key = this.keyword.trim().toLowerCase();
+    const byDomain: Map<string, AdLogGroup> = new Map();
+    const groups: AdLogGroup[] = [];
+    for (const row of rows) {
+      if (row.interrupted) {
+        if (this.detailDomain.length === 0) { groups.push(new AdLogGroup('', row)); }
+        continue;
+      }
+      const domain = FeatureModules.destinationDomain(row.destination);
+      const route = this.routeKind(row);
+      if (domain.length === 0 || !domain.includes(key)
+        || (this.detailDomain.length > 0 && this.detailDomain !== domain)
+        || (this.selectedApp.length > 0 && this.selectedApp !== row.app)
+        || (this.routeFilter.length > 0 && this.routeFilter !== route)
+        || (this.suspectedOnly && this.routeFilter !== 'blocked' && FeatureModules.adSignal(domain).length === 0)) {
+        continue;
+      }
+      let group = this.detailDomain.length === 0 ? byDomain.get(domain) : undefined;
+      if (group === undefined) {
+        group = new AdLogGroup(domain, row);
+        groups.push(group);
+        if (this.detailDomain.length === 0) { byDomain.set(domain, group); }
+      }
+      group.add(route);
+    }
+    return groups;
+  }
+
+  private selectedMark(): AdLogMark | undefined {
+    return this.marks.find((mark: AdLogMark): boolean => mark.id === this.selectedMarkId);
+  }
+
+  private selectMark(id: number): void {
+    this.detailDomain = '';
+    this.selectedMarkId = id;
+    this.suspectedOnly = id === 0;
+    this.keyword = '';
+    this.routeFilter = '';
+    this.refresh();
+  }
+
+  private markIncident(label: string): void {
+    if (!this.capture.enabled() && !this.capture.hasCurrentRows()) { return; }
+    const mark = new AdLogMark();
+    mark.id = ++lastAdMarkId;
+    mark.captureId = this.capture.currentCaptureId();
+    mark.time = Date.now();
+    mark.label = label;
+    adMarks = [mark].concat(adMarks).slice(0, 8);
+    this.marks = adMarks.slice();
+    this.selectMark(mark.id);
+  }
+
+  private clearAdLogs(): void {
+    adMarks = [];
+    this.marks = [];
+    this.selectedMarkId = 0;
+    this.detailDomain = '';
+    this.capture.clear();
+    this.refresh();
+  }
+
+  private markOptions(): SelectOption[] {
+    const options: SelectOption[] = [{ value: '所有时段' }];
+    return options.concat(this.marks.map((mark: AdLogMark): SelectOption => ({ value: this.markLabel(mark) })));
+  }
+
+  private markLabel(mark: AdLogMark | undefined): string {
+    return mark === undefined ? '所有时段' : mark.label + ' · ' + this.timeLabel(mark.time);
+  }
+
+  private markIndex(): number {
+    return this.marks.findIndex((mark: AdLogMark): boolean => mark.id === this.selectedMarkId) + 1;
+  }
+
+  private toggle(): void {
+    if (this.capture.enabled()) {
+      this.capture.stop();
+    } else {
+      this.allCaptures = false;
+      this.selectedMarkId = 0;
+      this.suspectedOnly = true;
+      this.routeFilter = '';
+      this.capture.start(getContext(this) as Context);
+    }
+    this.refresh();
+  }
+
+  private statusText(): string {
+    if (this.phase === 'open') { return '采集中 · 可以切到目标 APP 复现广告'; }
+    if (!this.recording && this.capture.timedOut()) { return '已自动停止 · 本次记录已保留'; }
+    if (this.phase === 'connecting') { return '正在连接日志流…'; }
+    if (this.phase === 'waiting') { return '等待 VPN 连接'; }
+    if (this.phase === 'paused') { return 'VPN 已断开，日志已暂停'; }
+    if (this.phase === 'retrying') {
+      if (this.logFailure === 'controller') { return '内核暂未响应，正在重试…'; }
+      if (this.logFailure === 'handshake') { return '日志连接未建立，正在重试…'; }
+      return '采集中断，正在重连…';
+    }
+    return '开始采集后，可保持去广告模块开启。';
+  }
+
+  private routeKind(row: RouteLogRecord): string {
+    if (row.route === 'REJECT' || row.route.endsWith('[REJECT]')
+      || row.route === 'REJECT-DROP' || row.route.endsWith('[REJECT-DROP]')) { return 'blocked'; }
+    if (row.failed) { return 'failed'; }
+    if (row.route === 'DIRECT' || row.route.endsWith('[DIRECT]')) { return 'direct'; }
+    return 'proxy';
+  }
+
+  private routeLabel(row: RouteLogRecord): string {
+    switch (this.routeKind(row)) {
+      case 'failed': return '连接失败';
+      case 'direct': return '直连';
+      case 'blocked': return '已拦截';
+      default: return row.route === 'GLOBAL' ? '全局代理' : '代理';
+    }
+  }
+
+  private timeLabel(ms: number): string {
+    const date = new Date(ms);
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
+  }
+
+  private appOptions(): SelectOption[] {
+    return ['全部应用'].concat(this.apps).map((app: string): SelectOption => ({ value: app }));
+  }
+
+  private setRouteFilter(value: string): void {
+    this.routeFilter = value;
+    this.refresh();
+  }
+
+  private async openAdPicker(domain: string): Promise<void> {
+    if (this.adBusy) { return; }
+    try {
+      await SettingsService.init(getContext(this) as Context);
+      const saved = (await SettingsService.load()).featureModules;
+      if (this.addedView || this.selectingModule) { return; }
+      this.adModules = FeatureModules.list(saved).map((module: FeatureModule): LogAdModuleOption => {
+        const option = new LogAdModuleOption();
+        option.id = module.id;
+        option.title = module.title;
+        option.active = saved[module.id]?.enabled === true;
+        return option;
+      });
+      this.adModuleIndex = 0;
+      this.adDomain = domain;
+    } catch (_error) {
+      this.adNotice = '无法读取功能模块，请重试。';
+    }
+  }
+
+  private async addAdDomain(): Promise<void> {
+    const selected = this.adModules[this.adModuleIndex];
+    if (this.adBusy || this.adDomain.length === 0 || selected === undefined) { return; }
+    this.adBusy = true;
+    this.adNotice = '正在保存规则…';
+    try {
+      const result = await RouteLogAdRules.add(selected.id, this.adDomain, !selected.active);
+      this.adNotice = result.message;
+      if (result.change !== null) {
+        this.adUndo = result.change;
+        this.adDomain = '';
+      }
+    } catch (_error) {
+      this.adNotice = '添加未完成，请重试。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private async undoAdDomain(): Promise<void> {
+    const change = this.adUndo;
+    if (this.adBusy || change === null) { return; }
+    this.adBusy = true;
+    this.adNotice = '正在撤销…';
+    try {
+      this.adNotice = await RouteLogAdRules.undo(change);
+      this.adUndo = null;
+      if (this.addedView) { await this.loadAdCollection(); }
+    } catch (_error) {
+      this.adNotice = '撤销未完成，请重试。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private toggleAdCollection(): void {
+    if (this.adBusy) { return; }
+    this.adDomain = '';
+    this.resetModuleSelection();
+    this.addedView = !this.addedView;
+    if (this.addedView) { this.loadAdCollection(); }
+  }
+
+  private resetModuleSelection(): void {
+    const wasSelecting = this.selectingModule;
+    this.selectingModule = false;
+    this.moduleDomains = [];
+    this.moduleTitle = '';
+    if (wasSelecting) { this.refresh(); }
+  }
+
+  private startModuleSelection(): void {
+    if (this.adBusy) { return; }
+    this.adDomain = '';
+    this.selectingModule = true;
+    this.detailDomain = '';
+    this.moduleTitle = '';
+    this.refresh();
+  }
+
+  private selectModuleDomain(domain: string, checked: boolean): void {
+    if (this.adBusy || domain.length === 0) { return; }
+    const selected = this.moduleDomains.includes(domain);
+    if (checked === selected) { return; }
+    if (!checked) {
+      this.moduleDomains = this.moduleDomains.filter((selected: string): boolean => selected !== domain);
+    } else if (this.moduleDomains.length < FeatureModuleSetting.MAX_DOMAINS) {
+      this.moduleDomains = this.moduleDomains.concat(domain);
+    } else {
+      this.adNotice = `每个模块最多可选择 ${FeatureModuleSetting.MAX_DOMAINS} 个域名。`;
+    }
+  }
+
+  private async createModule(): Promise<void> {
+    const title = this.moduleTitle.trim();
+    if (this.adBusy || title.length === 0 || this.moduleDomains.length === 0) { return; }
+    this.adBusy = true;
+    try {
+      await SettingsService.init(getContext(this) as Context);
+      const created = await RouteLogAdRules.create(FeatureModules.GENERATED_PREFIX + util.generateRandomUUID(),
+        title, this.moduleDomains);
+      if (created) {
+        this.resetModuleSelection();
+        this.adNotice = `已生成「${title}」，可回到功能模块开启。`;
+      } else {
+        this.adNotice = '无法生成模块，请检查名称、域名数量和模块数量。';
+      }
+    } catch (_error) {
+      this.adNotice = '生成状态未确认，请到功能模块查看。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private async loadAdCollection(): Promise<void> {
+    this.collectionLoading = true;
+    try {
+      await SettingsService.init(getContext(this) as Context);
+      this.collection = RouteLogAdRules.collection(await SettingsService.load());
+      this.filterAdCollection();
+    } catch (_error) {
+      this.adNotice = '无法读取已加入的规则，请重试。';
+    } finally {
+      this.collectionLoading = false;
+    }
+  }
+
+  private filterAdCollection(): void {
+    const query = this.collectionQuery.trim().toLowerCase();
+    const rows = this.collection.filter((entry: LogAdCollectionEntry): boolean =>
+      entry.domain.includes(query) || entry.title.toLowerCase().includes(query));
+    this.collectionCount = rows.length;
+    this.addedRows.replace(rows);
+  }
+
+  private async removeAdEntry(entry: LogAdCollectionEntry): Promise<void> {
+    if (this.adBusy) { return; }
+    this.adBusy = true;
+    let confirmed = false;
+    try {
+      const reply = await promptAction.showDialog({
+        title: '撤销这条拦截',
+        message: `从「${entry.title}」移除 ${entry.domain}？`,
+        buttons: [{ text: '取消', color: $r('app.color.ui_text_secondary') },
+          { text: '撤销规则', color: $r('app.color.ui_text_blue') }]
+      });
+      if (reply.index !== 1) { return; }
+      confirmed = true;
+      this.adNotice = await RouteLogAdRules.remove(entry);
+      if (this.adUndo?.moduleId === entry.moduleId && this.adUndo?.domain === entry.domain) { this.adUndo = null; }
+      await this.loadAdCollection();
+    } catch (_error) {
+      if (confirmed) { this.adNotice = '撤销未完成，请重试。'; }
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private async inspectBlockedRule(row: RouteLogRecord): Promise<void> {
+    if (this.adBusy) { return; }
+    this.adBusy = true;
+    try {
+      await SettingsService.init(getContext(this) as Context);
+      const settings = await SettingsService.load();
+      const origin = RouteLogAdRules.locate(settings, row.destination, row.rule);
+      const buttons: promptAction.Button[] = [
+        { text: '关闭', color: $r('app.color.ui_text_secondary') }
+      ];
+      if (origin !== null) {
+        if (origin.preset) { buttons.push({ text: '查看预设', color: $r('app.color.ui_text_blue') }); }
+        buttons.push({ text: origin.preset ? '停用这条' : '移除此条', color: $r('app.color.ui_text_blue') });
+      }
+      const description = origin === null ? '当前模块中未找到对应规则。'
+        : `当前设置匹配「${origin.title}」的${origin.preset ? '预设规则' : '采集域名'} ${origin.domain}。`
+          + (origin.suffix ? '\n此操作会停用该域名及其子域名的这条规则。' : '');
+      const coverage = RouteLogAdRules.remainingCoverage(settings, row.destination);
+      const coverageText = coverage.length > 0 ? '\n当前覆盖模块：' + coverage.join('、') : '';
+      const answer = await promptAction.showDialog({
+        title: '拦截规则',
+        message: `${row.rule}\n${description}${coverageText}`,
+        buttons
+      });
+      if (origin === null || answer.index < 1) { return; }
+      if (answer.index === 1 && origin.preset) {
+        await this.getUIContext().getRouter().pushUrl({
+          url: 'pages/FeatureModulePresetsPage',
+          params: { moduleId: origin.moduleId, ruleDomain: origin.domain, ruleSuffix: origin.suffix }
+        });
+      } else if (answer.index === (origin.preset ? 2 : 1)) {
+        const result = await RouteLogAdRules.disableMatched(origin, row.destination, row.rule);
+        this.adNotice = result.message;
+        if (result.changed) {
+          this.pendingApplyDestination = result.pending ? row.destination : '';
+          if (this.adUndo?.moduleId === origin.moduleId && this.adUndo?.domain === origin.domain) { this.adUndo = null; }
+          if (this.addedView) { await this.loadAdCollection(); }
+        }
+      }
+    } catch (_error) {
+      this.adNotice = '无法查看规则来源，请重试。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  private async retryRuleApply(): Promise<void> {
+    if (this.adBusy) { return; }
+    this.adBusy = true;
+    try {
+      const result = await RouteLogAdRules.applyPending();
+      this.adNotice = result.message;
+      if (!result.pending) {
+        const destination = this.pendingApplyDestination;
+        this.pendingApplyDestination = '';
+        const coverage = destination.length > 0
+          ? RouteLogAdRules.remainingCoverage(await SettingsService.load(), destination) : [];
+        if (coverage.length > 0) { this.adNotice += ` 当前设置中，「${coverage.join('」「')}」仍有规则覆盖此域名。`; }
+      }
+    } catch (_error) {
+      this.adNotice = '暂时无法确认规则状态。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
+  @Builder
+  AdCollection() {
+    TextInput({ text: this.collectionQuery, placeholder: '搜索已加入的域名或模块' })
+      .height(40).width('100%').fontSize(13).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      .onChange((value: string): void => { this.collectionQuery = value; this.filterAdCollection(); })
+    if (this.collectionLoading) {
+      Text('正在读取已加入的域名…').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+    } else if (this.collectionCount === 0) {
+      Text(this.collectionQuery.trim().length > 0 ? '没有符合搜索条件的域名。' : '手动加入模块的域名会显示在这里。')
+        .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+    } else {
+      List({ space: 6 }) {
+        LazyForEach(this.addedRows, (entry: LogAdCollectionEntry) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Column({ space: 4 }) {
+                Text(entry.domain).fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                Text(entry.title + (FeatureModules.protectsPlayback(entry.domain) ? ' · 播放保护'
+                  : entry.enabled ? ' · 已开启' : ' · 已关闭')).fontSize(11).width('100%')
+                  .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              }.layoutWeight(1)
+              Button('撤销').height(32).fontSize(12).enabled(!this.adBusy)
+                .accessibilityText('撤销 ' + entry.domain)
+                .onClick((): void => { this.removeAdEntry(entry); })
+            }.width('100%').padding(10).borderRadius(TunBoxGeometry.cardRadius)
+              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+          }
+        }, (entry: LogAdCollectionEntry): string => `${entry.moduleId}|${entry.domain}|${entry.enabled}`)
+      }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+    }
+  }
+
+  private adSelectOptions(): SelectOption[] {
+    return this.adModules.map((module: LogAdModuleOption): SelectOption =>
+      ({ value: module.title + (module.active ? ' · 已开启' : ' · 已关闭') }));
+  }
+
+  @Builder
+  AdPicker() {
+    Column({ space: 6 }) {
+      Text(this.adDomain).width('100%').fontSize(13).fontWeight(FontWeight.Medium)
+        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      Select(this.adSelectOptions()).selected(this.adModuleIndex)
+        .value(this.adSelectOptions()[this.adModuleIndex].value)
+        .width('100%').enabled(!this.adBusy).accessibilityText('选择去广告模块')
+        .onSelect((index: number): void => { this.adModuleIndex = index; })
+      Row({ space: 8 }) {
+        Button('取消').height(34).enabled(!this.adBusy).onClick((): void => { this.adDomain = ''; })
+        Button(this.adModules[this.adModuleIndex].active ? '加入并应用' : '加入并开启')
+          .height(34).layoutWeight(1).enabled(!this.adBusy)
+          .onClick((): void => { this.addAdDomain(); })
+      }.width('100%')
+    }.width('100%').padding(10).borderRadius(TunBoxGeometry.cardRadius)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+  }
+
+  @Builder
+  FilterMenu() {
+    Menu() {
+      MenuItem({ content: '全部连接' }).selectIcon(true).selected(this.routeFilter === '')
+        .onClick((): void => this.setRouteFilter(''))
+      MenuItem({ content: '代理' }).selectIcon(true).selected(this.routeFilter === 'proxy')
+        .onClick((): void => this.setRouteFilter('proxy'))
+      MenuItem({ content: '直连' }).selectIcon(true).selected(this.routeFilter === 'direct')
+        .onClick((): void => this.setRouteFilter('direct'))
+      MenuItem({ content: '已拦截' }).selectIcon(true).selected(this.routeFilter === 'blocked')
+        .onClick((): void => this.setRouteFilter('blocked'))
+      MenuItem({ content: '连接失败' }).selectIcon(true).selected(this.routeFilter === 'failed')
+        .onClick((): void => this.setRouteFilter('failed'))
+    }
+  }
+
+  @Builder
+  LogMenu() {
+    Menu() {
+      MenuItem({ content: this.recording ? '停止采集' : '开始采集' })
+        .onClick((): void => this.toggle())
+      MenuItem({ content: '清空日志' }).enabled(this.hasRecords || this.marks.length > 0)
+        .onClick((): void => this.clearAdLogs())
+      MenuItem({ content: '筛选', builder: this.FilterMenu })
+    }
+  }
+
+  @Builder
+  CaptureScopeButton(title: string, all: boolean) {
+    Button(title, { type: ButtonType.Normal }).height(30).fontSize(12)
+      .padding({ left: 12, right: 12 }).borderRadius(10)
+      .fontColor(this.selectedMarkId === 0 && this.allCaptures === all ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+        : TunBoxTextColors.secondaryFor(this.themeRevision))
+      .backgroundColor(this.selectedMarkId === 0 && this.allCaptures === all ? TunBoxColors.primaryFor(this.themeRevision)
+        : TunBoxColors.surfaceCard(this.themeRevision))
+      .accessibilityText(title + '记录')
+      .onClick((): void => {
+        this.allCaptures = all;
+        if (this.selectedMarkId > 0) { this.selectMark(0); } else { this.refresh(); }
+      })
+  }
+
+  @Builder
+  MarkedRouteButton(label: string, route: string) {
+    Button(label, { type: ButtonType.Normal }).height(30).fontSize(11).layoutWeight(1)
+      .backgroundColor(!this.suspectedOnly && this.routeFilter === route ? TunBoxColors.primaryFor(this.themeRevision)
+        : TunBoxColors.surfaceCard(this.themeRevision))
+      .fontColor(!this.suspectedOnly && this.routeFilter === route ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+        : TunBoxTextColors.secondaryFor(this.themeRevision))
+      .onClick((): void => { this.suspectedOnly = false; this.setRouteFilter(route); })
+  }
+
+  @Builder
+  IncidentMarks() {
+    if (this.canMark) {
+      Row({ space: 6 }) {
+        Button('刚遇到广告', { type: ButtonType.Normal }).height(32).fontSize(12).layoutWeight(1)
+          .enabled(!this.adBusy && !this.selectingModule)
+          .onClick((): void => this.markIncident('广告'))
+        Button('正片刚卡顿', { type: ButtonType.Normal }).height(32).fontSize(12).layoutWeight(1)
+          .enabled(!this.adBusy && !this.selectingModule)
+          .onClick((): void => this.markIncident('卡顿'))
+      }.width('100%')
+    }
+    if (this.marks.length > 0) {
+      Select(this.markOptions()).selected(this.markIndex()).value(this.markLabel(this.selectedMark()))
+        .width('100%').enabled(!this.selectingModule)
+        .accessibilityText('选择广告或卡顿标记')
+        .onSelect((index: number): void => this.selectMark(this.marks[index - 1]?.id ?? 0))
+    }
+    if (this.selectedMarkId > 0) {
+      Text('标记前 20 秒、后 10 秒').fontSize(11).width('100%')
+        .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      Row({ space: 6 }) {
+        this.MarkedRouteButton('全部走向', '')
+        this.MarkedRouteButton('已拦截', 'blocked')
+        this.MarkedRouteButton('直连', 'direct')
+      }.width('100%')
+    }
+  }
+
+  @Builder
+  LogRow(row: RouteLogRecord, domain: string) {
+    Column({ space: 5 }) {
+      Row({ space: 8 }) {
+        Text(domain)
+          .fontSize(14).fontWeight(FontWeight.Medium).layoutWeight(1)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Text(this.routeLabel(row))
+          .fontSize(11).fontWeight(FontWeight.Medium)
+          .fontColor(row.failed ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision))
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Row({ space: 8 }) {
+        Column({ space: 4 }) {
+          Text(`${this.timeLabel(row.receivedAt)}${row.app.length > 0 ? ' · ' + row.app : ''}`)
+            .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+          if ((this.detailDomain.length > 0 || this.routeKind(row) === 'blocked') && row.rule.length > 0) {
+            Text(row.rule).fontSize(11).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          }
+          if (FeatureModules.protectsPlayback(domain)) {
+            Text('播放保护').fontSize(11).width('100%')
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          } else if (FeatureModules.adSignal(row.destination).length > 0) {
+            Text(FeatureModules.adSignal(row.destination))
+              .fontSize(11).width('100%').fontColor(TunBoxColors.primaryFor(this.themeRevision))
+          }
+        }.layoutWeight(1)
+        if (!FeatureModules.protectsPlayback(domain) && this.selectingModule) {
+          Checkbox({ name: domain })
+            .select(this.moduleDomains.includes(domain))
+            .enabled(!this.adBusy)
+            .accessibilityText('选择 ' + domain)
+            .onChange((checked: boolean): void => this.selectModuleDomain(domain, checked))
+        } else if (this.routeKind(row) === 'blocked' && row.rule.length > 0) {
+          Button('规则来源').height(30).fontSize(12).enabled(!this.adBusy)
+            .accessibilityText('查看 ' + domain + ' 的拦截规则')
+            .onClick((): void => { this.inspectBlockedRule(row); })
+        } else if (!FeatureModules.protectsPlayback(domain)) {
+          Button('加入').height(30).fontSize(12).enabled(!this.adBusy)
+            .accessibilityText('加入 ' + domain)
+            .onClick((): void => { this.openAdPicker(domain); })
+        }
+      }.width('100%')
+    }
+    .width('100%').padding(12).borderRadius(TunBoxGeometry.cardRadius)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+  }
+
+  @Builder
+  ModuleSelection() {
+    Column({ space: 6 }) {
+      TextInput({ text: this.moduleTitle, placeholder: '模块名称' }).height(38).width('100%')
+        .maxLength(FeatureModuleSetting.MAX_TITLE).enabled(!this.adBusy)
+        .onChange((value: string): void => { this.moduleTitle = value; })
+      Row({ space: 8 }) {
+        Button('取消').height(34).enabled(!this.adBusy).onClick((): void => this.resetModuleSelection())
+        Button(`生成模块（${this.moduleDomains.length}）`).height(34).layoutWeight(1)
+          .enabled(!this.adBusy && this.moduleTitle.trim().length > 0 && this.moduleDomains.length > 0)
+          .onClick((): void => { this.createModule(); })
+      }.width('100%')
+    }.width('100%').padding(10).borderRadius(TunBoxGeometry.cardRadius)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+  }
+
+  @Builder
+  LogFeed() {
+    TextInput({ text: this.keyword, placeholder: '筛选域名' })
+      .height(40).width('100%').fontSize(13)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      .onChange((value: string): void => { this.keyword = value; this.refresh(); })
+    if (this.adDomain.length > 0) {
+      this.AdPicker()
+    } else if (this.selectingModule) {
+      this.ModuleSelection()
+    }
+    Row() {
+      if (this.apps.length > 0) {
+        Select(this.appOptions())
+          .selected(this.selectedApp.length === 0 ? 0 : this.apps.indexOf(this.selectedApp) + 1)
+          .value(this.selectedApp || '全部应用')
+          .accessibilityText('按应用筛选')
+          .onSelect((index: number): void => {
+            this.selectedApp = index > 0 ? this.apps[index - 1] : '';
+            this.refresh();
+          })
+      }
+      if (this.routeFilter.length > 0) {
+        Button('清除出站筛选').fontSize(11).height(30)
+          .onClick((): void => this.setRouteFilter(''))
+      }
+      Blank()
+      if (this.domainCount > 0 && !this.selectingModule && this.adDomain.length === 0
+        && this.detailDomain.length === 0) {
+        Button('多选生成').fontSize(11).height(30).enabled(!this.adBusy)
+          .onClick((): void => this.startModuleSelection())
+      }
+    }.width('100%')
+
+    if (this.detailDomain.length > 0) {
+      Row({ space: 8 }) {
+        Button('返回域名列表').height(30).fontSize(11).onClick((): void => {
+          this.detailDomain = '';
+          this.refresh();
+        })
+        Text(this.detailDomain).fontSize(12).layoutWeight(1).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.width('100%')
+    }
+
+    if (this.count > 0) {
+      List({ space: 6 }) {
+        LazyForEach(this.results, (group: AdLogGroup) => {
+          ListItem() {
+            if (group.latest.interrupted) {
+              Text(this.timeLabel(group.latest.receivedAt) + ' · 采集中断，期间记录可能缺失')
+                .width('100%').padding(10).fontSize(12)
+                .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            } else {
+              Column() {
+                this.LogRow(group.latest, group.domain)
+                if (group.count() > 1 && !this.selectingModule) {
+                  Button(group.summary() + ' · 查看明细').height(30).fontSize(11)
+                    .onClick((): void => {
+                      this.detailDomain = group.domain;
+                      this.refresh();
+                    })
+                }
+              }.width('100%')
+            }
+          }
+        }, (group: AdLogGroup): string => `${group.latest.id}|${group.summary()}|${this.detailDomain}`)
+      }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
+    } else {
+      Text(this.selectedMarkId > 0 ? '该时段暂无符合筛选条件的记录。'
+        : !this.hasRecords ? '开始采集后，到目标 APP 播放，再回来查看域名。'
+        : this.suspectedOnly && this.keyword.length === 0 && this.routeFilter.length === 0
+          ? '暂无疑似广告域名，可关闭筛选查看全部域名。'
+        : this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0
+        ? '没有符合筛选条件的记录'
+        : this.recording ? '暂无经过 TunboxSub 的新连接'
+          : this.allCaptures ? '暂无日志记录' : '本次没有记录')
+        .width('100%').textAlign(TextAlign.Center).padding({ top: 30 }).fontSize(13)
+        .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Top }) {
+      Column()
+        .width('100%').height('100%')
+        .linearGradient({ angle: 180,
+          colors: [[TunBoxColors.bgGradientStart(this.themeRevision), 0.0],
+            [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]] })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+
+      Column() {
+        TopNavBar({ title: '广告日志', hasBack: true }) {
+          Row({ space: 6 }) {
+            Button(this.recording ? '停止采集' : '开始采集')
+              .fontSize(12).height(34).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+              .onClick((): void => this.toggle())
+            Button({ type: ButtonType.Circle }) {
+              Image($r('app.media.ic_more')).width(18).height(18)
+                .fillColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            }
+            .width(36).height(36).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+            .accessibilityText('更多日志操作')
+            .bindMenu(this.LogMenu)
+          }
+        }
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text(this.recording && this.remainingMinutes > 0
+              ? this.statusText() + ' · 剩余 ' + this.remainingMinutes + ' 分钟' : this.statusText())
+              .layoutWeight(1).fontSize(11)
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            if (this.phase === 'retrying') {
+              Button('立即重连').fontSize(11).height(30).onClick((): void => this.capture.refresh())
+            }
+          }.width('100%')
+
+          Row({ space: 6 }) {
+            if (!this.addedView) {
+              this.CaptureScopeButton('本次', false)
+              this.CaptureScopeButton('全部', true)
+              Button('疑似广告', { type: ButtonType.Normal }).height(30).fontSize(12)
+                .padding({ left: 8, right: 8 }).borderRadius(10)
+                .backgroundColor(this.suspectedOnly ? TunBoxColors.primaryFor(this.themeRevision)
+                  : TunBoxColors.surfaceCard(this.themeRevision))
+                .fontColor(this.suspectedOnly ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+                  : TunBoxTextColors.secondaryFor(this.themeRevision))
+                .onClick((): void => {
+                  this.suspectedOnly = !this.suspectedOnly;
+                  if (this.suspectedOnly && this.selectedMarkId > 0) { this.routeFilter = ''; }
+                  this.refresh();
+                })
+            }
+            Blank()
+            Button(this.addedView ? '返回采集' : '已加入', { type: ButtonType.Normal }).height(30).fontSize(12)
+              .padding({ left: 9, right: 9 }).borderRadius(10)
+              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+              .fontColor(TunBoxColors.primaryFor(this.themeRevision)).enabled(!this.adBusy)
+              .onClick((): void => this.toggleAdCollection())
+          }.width('100%')
+          if (!this.addedView) { this.IncidentMarks() }
+          if (this.adNotice.length > 0 || this.applyStatus === 'pending' || this.applyStatus === 'unsaved') {
+            Row({ space: 8 }) {
+              Text(this.adNotice.length > 0 ? this.adNotice
+                : this.applyStatus === 'unsaved' ? '规则保存未确认' : '规则已保存，待应用').fontSize(11).layoutWeight(1)
+                .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              if (this.applyStatus === 'pending' || this.applyStatus === 'unsaved') {
+                Button('重试应用').height(32).enabled(!this.adBusy).onClick((): void => { this.retryRuleApply(); })
+              }
+              if (this.adUndo !== null) {
+                Button('撤销').height(32).enabled(!this.adBusy).onClick((): void => { this.undoAdDomain(); })
+              }
+            }.width('100%')
+          }
+          if (this.addedView) {
+            this.AdCollection()
+          } else {
+            this.LogFeed()
+          }
+        }
+        .width('100%').layoutWeight(1)
+        .padding({ left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding, top: 8, bottom: 16 })
+      }
+      .width('100%').height('100%')
+    }
+    .width('100%').height('100%')
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "entry",
+  "version": "0.9.9.22",
+  "description": "TunboxSub HarmonyOS entry module",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "types": "./src/main/cpp/types/libtunbox_core_napi/index.d.ts",
+  "dependencies": {
+    "libtunbox_core_napi.so": "file:./src/main/cpp/types/libtunbox_core_napi"
+  }
+}

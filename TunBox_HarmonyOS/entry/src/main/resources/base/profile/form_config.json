@@ -1,0 +1,101 @@
+{
+  "forms": [
+    {
+      "name": "TunBoxCompactToggleCard",
+      "displayName": "$string:form_compact_desc",
+      "description": "$string:form_compact_desc",
+      "isDefault": false,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/CompactToggleCard.ets",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "1*2",
+      "supportDimensions": ["1*2"]
+    },
+    {
+      "name": "TunBoxToggleCard",
+      "displayName": "$string:form_desc",
+      "description": "$string:form_desc",
+      "isDefault": true,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/ToggleCard.ets",
+      "formConfigAbility": "ability://EntryFormEditAbility",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2"]
+    },
+    {
+      "name": "TunBoxPowerToggleCard",
+      "displayName": "$string:form_power_toggle_desc",
+      "description": "$string:form_power_toggle_desc",
+      "isDefault": false,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/PowerToggleCard.ets",
+      "formConfigAbility": "ability://EntryFormEditAbility",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2"]
+    },
+    {
+      "name": "TunBoxSliderToggleCard",
+      "displayName": "$string:form_slider_toggle_desc",
+      "description": "$string:form_slider_toggle_desc",
+      "isDefault": false,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/SliderToggleCard.ets",
+      "formConfigAbility": "ability://EntryFormEditAbility",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2"]
+    },
+    {
+      "name": "TunBoxInfoCard",
+      "displayName": "$string:form_info_desc",
+      "description": "$string:form_info_desc",
+      "isDefault": false,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/InfoCard.ets",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "2*4",
+      "supportDimensions": ["2*4"]
+    },
+    {
+      "name": "TunBoxRouteCard",
+      "displayName": "$string:form_route_desc",
+      "description": "$string:form_route_desc",
+      "isDefault": false,
+      "uiSyntax": "arkts",
+      "src": "./ets/widget/RouteCard.ets",
+      "formConfigAbility": "ability://EntryFormEditAbility",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "updateEnabled": false,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2"]
+    }
+  ]
+}
