@@ -52,6 +52,11 @@ struct FeatureModulesPage {
       .catch((): void => { this.notice = '无法打开广告日志，请重试。'; });
   }
 
+  private openModuleRetest(moduleId: string): void {
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/AdLogsPage', params: { verifyModuleId: moduleId } })
+      .catch((): void => { this.notice = '无法打开拦截复测，请重试。'; });
+  }
+
   onPageHide(): void { this.cancelChecks = true; }
 
   private openEditor(mode: string, moduleId: string = ''): void {
@@ -432,6 +437,11 @@ struct FeatureModulesPage {
       if (this.sourceUrl(module.id).length > 0) {
         Text(this.sourceUrl(module.id)).fontSize(11).width('100%').maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      }
+      if (this.moduleEnabled(module.id)) {
+        Button('复测拦截').height(40).width('100%').fontSize(13)
+          .enabled(this.ready && !this.busy && !this.pendingWrite)
+          .onClick((): void => { this.openModuleRetest(module.id); })
       }
       Row({ space: 6 }) {
         Button('编辑规则').height(40).layoutWeight(1).fontSize(12).enabled(this.ready && !this.busy && !this.pendingWrite)
