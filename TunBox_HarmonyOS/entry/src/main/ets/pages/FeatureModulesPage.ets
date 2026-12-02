@@ -678,6 +678,10 @@ struct FeatureModulesPage {
         Column({ space: 12 }) {
           this.Overview()
           Row({ space: 8 }) {
+            this.Tool('在线模块', $r('app.media.ic_globe'), (): void => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/FeatureModuleCatalogPage' })
+                .catch((): void => { this.notice = '无法打开在线模块目录。'; });
+            }, 'catalog')
             this.Tool('域名检测', $r('app.media.ic_search'), (): void => { this.diagnosisOpen = !this.diagnosisOpen; }, 'diagnose')
             this.Tool('批量更新', $r('app.media.ic_refresh'), (): void => { this.checkUpdates(); }, 'update')
           }.width('100%')

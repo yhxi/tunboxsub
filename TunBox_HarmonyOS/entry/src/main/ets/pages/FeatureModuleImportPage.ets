@@ -27,6 +27,8 @@ struct FeatureModuleImportPage {
   @State private domains: string[] = [];
   @State private skipped: number = 0;
   @State private protectedCount: number = 0;
+  @State private unsupported: string = '';
+  @State private author: string = '';
   @State private busy: boolean = false;
   @State private message: string = '';
   @State private query: string = '';
@@ -36,12 +38,18 @@ struct FeatureModuleImportPage {
   private readonly previewRows: RouteLogRows<FeatureModulePresetRule> = new RouteLogRows<FeatureModulePresetRule>();
   private details: FeatureModuleSetting = new FeatureModuleSetting();
   private moduleId: string = '';
+  private openedFromCatalog: boolean = false;
   private originalMeta: string = '';
 
   aboutToAppear(): void {
     const params = this.getUIContext().getRouter().getParams() as ModuleImportParams | undefined;
     this.mode = params?.mode ?? 'github';
     this.moduleId = params?.moduleId ?? '';
+    if (this.mode === 'github' && params?.sourceUrl) {
+      this.openedFromCatalog = true;
+      this.link = params.sourceUrl;
+      this.previewGithub();
+    }
     if (this.mode === 'edit') { this.loadMetadata(); }
     if (this.mode === 'capture') {
       this.name = params?.title ?? '';
@@ -115,6 +123,8 @@ struct FeatureModuleImportPage {
     this.excluded = [];
     this.skipped = 0;
     this.protectedCount = 0;
+    this.unsupported = '';
+    this.author = '';
     this.message = '';
     this.refreshPreview();
   }
@@ -137,6 +147,8 @@ struct FeatureModuleImportPage {
     this.domains = draft.domains;
     this.excluded = [];
     this.skipped = draft.skipped;
+    this.unsupported = draft.unsupported;
+    this.author = draft.author;
     this.protectedCount = draft.rules.filter((rule: FeatureModulePresetRule): boolean =>
       FeatureModules.protectsRule(rule.domain, rule.suffix)).length;
     this.refreshPreview();
@@ -156,10 +168,12 @@ struct FeatureModuleImportPage {
     this.clearPreview();
     this.message = '正在读取规则…';
     try {
-      const draft = FeatureModuleWorkspace.github(await GitHubAdRuleImport.download(source));
+      const draft = FeatureModuleWorkspace.github(await GitHubAdRuleImport.download(source), true);
       draft.details.sourceUrl = source;
-      draft.title = decodeURIComponent(source.substring(source.lastIndexOf('/') + 1))
-        .replace(/\.[^.]+$/, '').slice(0, FeatureModuleSetting.MAX_TITLE) || 'GitHub 去广告模块';
+      if (draft.title.length === 0) {
+        draft.title = decodeURIComponent(source.substring(source.lastIndexOf('/') + 1))
+          .replace(/\.[^.]+$/, '').slice(0, FeatureModuleSetting.MAX_TITLE) || 'GitHub 去广告模块';
+      }
       this.accept(draft);
       this.message = '';
     } catch (error) { this.message = (error as Error).message || '读取源规则失败，请重试。'; }
@@ -231,13 +245,19 @@ struct FeatureModuleImportPage {
       await SettingsService.init(getContext(this) as Context);
       this.fillDetails();
       this.details.enabled = enable;
-      const created = await RouteLogAdRules.create(FeatureModules.GENERATED_PREFIX + util.generateRandomUUID(),
+      const id = FeatureModules.GENERATED_PREFIX + util.generateRandomUUID();
+      const created = await RouteLogAdRules.create(id,
         title, this.domains, this.chosenRules(), this.details.sourceUrl, this.details);
       if (!created) { this.message = '未能保存，请检查名称、规则或模块数量。'; return; }
       const result = enable ? await FeatureRuleApply.save(true, 'feature-module-create') : null;
       AppStorage.setOrCreate('feature_module_created', (AppStorage.get<number>('feature_module_created') ?? 0) + 1);
       promptAction.showToast({ message: result?.message ?? '模块已保存，默认关闭。' });
-      this.getUIContext().getRouter().back();
+      if (this.openedFromCatalog) {
+        AppStorage.setOrCreate('captured_feature_module_id', id);
+        this.getUIContext().getRouter().back({ url: 'pages/FeatureModulesPage' });
+      } else {
+        this.getUIContext().getRouter().back();
+      }
     } catch (_error) { this.message = '保存未确认，请返回模块列表检查。'; }
     finally { this.busy = false; }
   }
@@ -356,6 +376,18 @@ struct FeatureModuleImportPage {
               .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
           if (this.rules.length > 0) { this.RulePreview() }
+          if (this.unsupported.length > 0) {
+            Column({ space: 6 }) {
+              Text('导入预览').fontSize(15).fontWeight(FontWeight.Medium).width('100%')
+                .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              Text(this.author.length > 0 ? this.name + ' · ' + this.author : this.name)
+                .fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              Text(this.rules.length > 0 ? '可导入上方域名规则。其余条目暂不支持。' : '此插件没有可启用的域名规则。')
+                .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              Text(this.unsupported).fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            }.width('100%').padding(14).borderRadius(TunBoxGeometry.cardRadius)
+              .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+          }
           if (this.domains.length > 0) {
             Text(`另含 ${this.domains.length} 条自定义域名，随模块一起保存。`)
               .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))

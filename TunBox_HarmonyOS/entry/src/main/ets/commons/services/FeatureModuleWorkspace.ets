@@ -13,6 +13,7 @@ export class ModuleImportParams {
   moduleId: string = '';
   title: string = '';
   text: string = '';
+  sourceUrl: string = '';
 }
 
 export class ModuleDraft {
@@ -21,6 +22,8 @@ export class ModuleDraft {
   rules: FeatureModulePresetRule[] = [];
   domains: string[] = [];
   skipped: number = 0;
+  unsupported: string = '';
+  author: string = '';
 }
 
 class ModulePackage {
@@ -72,12 +75,20 @@ export class FeatureModuleWorkspace {
     }
   }
 
-  static github(text: string): ModuleDraft {
+  static github(text: string, allowPreviewOnly: boolean = false): ModuleDraft {
     const result = GitHubAdRuleImport.parse(text, []);
-    if (result.additions.length === 0) { throw new Error('源文件没有可导入的域名拦截规则。'); }
+    const unsupported = result.plugin.describe();
+    if (result.additions.length === 0 && !(allowPreviewOnly && unsupported.length > 0)) {
+      throw new Error('源文件没有可导入的域名拦截规则。');
+    }
     FeatureModuleWorkspace.validateCount(result.additions);
     const draft = new ModuleDraft();
+    draft.title = result.plugin.title.slice(0, FeatureModuleSetting.MAX_TITLE);
+    draft.author = result.plugin.author;
+    draft.unsupported = unsupported;
     draft.details.origin = 'github';
+    draft.details.description = result.plugin.description;
+    draft.details.version = result.plugin.version;
     draft.details.sourceRuleKeys = result.additions.map((rule: FeatureModulePresetRule): string =>
       FeatureModuleWorkspace.key(rule));
     draft.rules = FeatureModules.setPresetsEnabled(result.additions, true);
@@ -96,18 +107,25 @@ export class FeatureModuleWorkspace {
     const normalized: string[] = [];
     for (const raw of body.split(/\r?\n/)) {
       const line = raw.trim();
-      if (line.length === 0 || line.startsWith('#') || line.startsWith('//')) { continue; }
+      if (line.length === 0 || (line.startsWith('#') && !line.startsWith('#!')) || line.startsWith('//')) { continue; }
       const suffix = line.startsWith('*.');
       const domain = FeatureModules.normalizeDomain(suffix ? line.slice(2) : line);
       if (domain.length > 0) { normalized.push((suffix ? 'DOMAIN-SUFFIX,' : 'DOMAIN,') + domain + ',REJECT'); }
       else { normalized.push(line); }
     }
     const result = GitHubAdRuleImport.parse(normalized.join('\n'), []);
+    draft.title = result.plugin.title.slice(0, FeatureModuleSetting.MAX_TITLE);
+    draft.author = result.plugin.author;
+    draft.unsupported = result.plugin.describe();
+    draft.details.description = result.plugin.description;
+    draft.details.version = result.plugin.version;
     for (const item of result.additions) {
       draft.rules.push(new FeatureModulePresetRule(item.domain, item.suffix, FeatureModules.canEnablePreset(item)));
     }
     FeatureModuleWorkspace.validateCount(draft.rules);
-    if (draft.rules.length === 0) { throw new Error('没有找到可用域名。每行填写一个域名、*.域名或域名拦截规则。'); }
+    if (draft.rules.length === 0 && draft.unsupported.length === 0) {
+      throw new Error('没有找到可用域名。每行填写一个域名、*.域名或域名拦截规则。');
+    }
     draft.skipped = result.skipped + result.duplicates;
     return draft;
   }

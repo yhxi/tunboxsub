@@ -8,6 +8,29 @@ export class AdRuleImportDraft {
   duplicates: number = 0;
   skipped: number = 0;
   protectedCount: number = 0;
+  plugin: LoonPluginPreview = new LoonPluginPreview();
+}
+
+export class LoonPluginPreview {
+  title: string = '';
+  description: string = '';
+  author: string = '';
+  version: string = '';
+  rewrite: number = 0;
+  scripts: number = 0;
+  hosts: number = 0;
+  mitm: number = 0;
+  other: number = 0;
+
+  describe(): string {
+    const kinds: string[] = [];
+    if (this.rewrite > 0) { kinds.push('响应/请求重写 ' + this.rewrite); }
+    if (this.scripts > 0) { kinds.push('脚本 ' + this.scripts); }
+    if (this.hosts > 0) { kinds.push('Host ' + this.hosts); }
+    if (this.mitm > 0) { kinds.push('HTTPS 解密配置 ' + this.mitm); }
+    if (this.other > 0) { kinds.push('其他设置 ' + this.other); }
+    return kinds.join(' · ');
+  }
 }
 
 export class GitHubAdRuleImport {
@@ -45,17 +68,37 @@ export class GitHubAdRuleImport {
     for (const rule of existing) {
       known.add(FeatureModules.normalizeDomain(rule.domain) + '|' + rule.suffix);
     }
-    let ruleSection = true;
+    let currentSection = 'rule';
     for (const source of text.split(/\r?\n/)) {
       let line = source.trim();
-      if (line.length === 0 || line.startsWith('#') || line.startsWith('//')) { continue; }
-      const section = /^\[([a-z0-9_-]+)\]$/i.exec(line);
-      if (section !== null) {
-        const name = section[1].toLowerCase();
-        ruleSection = name === 'rule' || name === 'rules' || name === 'filter_local';
+      const meta = /^#!(name|desc|author|version)\s*=\s*(.*)$/i.exec(line);
+      if (meta !== null) {
+        const value = meta[2].trim();
+        switch (meta[1].toLowerCase()) {
+          case 'name': result.plugin.title = value.slice(0, 80); break;
+          case 'desc': result.plugin.description = value.slice(0, 240); break;
+          case 'author': result.plugin.author = value.slice(0, 80); break;
+          case 'version': result.plugin.version = value.slice(0, 32); break;
+        }
         continue;
       }
-      if (!ruleSection || line.toLowerCase() === 'rules:') { continue; }
+      if (line.length === 0 || line.startsWith('#') || line.startsWith('//')) { continue; }
+      const section = /^\[([a-z0-9_ -]+)\]$/i.exec(line);
+      if (section !== null) {
+        currentSection = section[1].trim().toLowerCase();
+        continue;
+      }
+      if (currentSection !== 'rule' && currentSection !== 'rules' && currentSection !== 'filter_local') {
+        switch (currentSection) {
+          case 'rewrite': result.plugin.rewrite++; break;
+          case 'script': result.plugin.scripts++; break;
+          case 'host': result.plugin.hosts++; break;
+          case 'mitm': result.plugin.mitm++; break;
+          default: result.plugin.other++; break;
+        }
+        continue;
+      }
+      if (line.toLowerCase() === 'rules:') { continue; }
       line = line.replace(/\s+(?:#|\/\/).*$/, '').replace(/^-\s+/, '').trim();
       if ((line.startsWith('"') && line.endsWith('"')) || (line.startsWith("'") && line.endsWith("'"))) {
         line = line.slice(1, -1);
