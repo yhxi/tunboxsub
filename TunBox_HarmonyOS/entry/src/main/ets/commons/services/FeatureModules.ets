@@ -142,6 +142,8 @@ export class FeatureModules {
   static knownAdSignal(destination: string): string {
     const domain = FeatureModules.destinationDomain(destination);
     if (domain.length === 0 || FeatureModules.protectsPlayback(domain)) { return ''; }
+    // Listed in AWAvenue-Ads-Rule. Exact match avoids treating other Unicom services as ads.
+    if (domain === 'smartad.10010.com') { return '联通广告域名特征'; }
     const host = domain.split('.')[0];
     // home-dns-adblock docs/domain-list.md: full episodes use a different host pattern.
     if (FeatureModules.matchesSuffix(domain, 'qznovelvod.com') && /^v\d+-(?:[a-z0-9]+-)*reading-ad$/.test(host)) {
