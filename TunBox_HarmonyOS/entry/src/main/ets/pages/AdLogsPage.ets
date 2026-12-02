@@ -102,6 +102,7 @@ const QUICK_CAPTURE_SECONDS = 30;
 let adMarks: AdLogMark[] = [];
 let lastAdMarkId = 0;
 let analyzedQuickCapture = 0;
+let lastRetestCaptureId = 0;
 
 @Entry
 @Component
@@ -158,6 +159,9 @@ struct AdLogsPage {
   @State private retestId: string = '';
   @State private retestResult: string = '';
   @State private retestHits: AdRetestHit[] = [];
+  @State private retestChecking: boolean = false;
+  @State private retestRules: string = '';
+  @State private retestDomainCount: number = 0;
   @State private secondsLeft: number = 0;
   @State private marks: AdLogMark[] = [];
   @State private selectedMarkId: number = 0;
@@ -166,6 +170,8 @@ struct AdLogsPage {
   private collection: LogAdCollectionEntry[] = [];
   private readonly capture: RouteLogCapture = adCapture;
   private readonly results: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
+  private readonly retestRows: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
+  private retestCaptureId: number = 0;
   private readonly addedRows: RouteLogRows<LogAdCollectionEntry> = new RouteLogRows<LogAdCollectionEntry>();
   private flushTimer: number = -1;
   private countdownTimer: number = -1;
@@ -180,9 +186,13 @@ struct AdLogsPage {
   private appNameHint: string = '';
   private readonly listener: () => void = (): void => this.scheduleRefresh();
 
-  onPageShow(): void {
+  aboutToAppear(): void {
     const params = this.getUIContext().getRouter().getParams() as Record<string, string> | undefined;
     if (params?.['verifyModuleId']) { this.retestId = params['verifyModuleId']; }
+  }
+
+  onPageShow(): void {
+    const params = this.getUIContext().getRouter().getParams() as Record<string, string> | undefined;
     this.marks = adMarks.slice();
     this.capture.addListener(this.listener);
     this.capture.refresh();
@@ -200,7 +210,10 @@ struct AdLogsPage {
   }
 
   onPageHide(): void { this.detach(); }
-  aboutToDisappear(): void { this.detach(); }
+  aboutToDisappear(): void {
+    this.detach();
+    this.discardOwnedRetest();
+  }
 
   private detach(): void {
     this.capture.removeListener(this.listener);
@@ -217,10 +230,13 @@ struct AdLogsPage {
   }
 
   private refresh(): void {
-    this.recording = this.capture.enabled();
+    const captureId = this.capture.currentCaptureId();
+    const foreignCapture = (this.retestId.length > 0 || captureId === lastRetestCaptureId) &&
+      captureId !== this.retestCaptureId;
+    this.recording = !foreignCapture && this.capture.enabled();
     this.quickCapture = this.capture.captureDurationSeconds() === QUICK_CAPTURE_SECONDS;
     this.secondsLeft = this.capture.remainingSeconds();
-    if (!this.recording && this.quickCapture && this.capture.currentCaptureId() > analyzedQuickCapture) {
+    if (!foreignCapture && !this.recording && this.quickCapture && captureId > analyzedQuickCapture) {
       this.finishQuickCapture();
     }
     const mark = this.selectedMark();
@@ -262,30 +278,31 @@ struct AdLogsPage {
       ? this.openingSample : this.capture.snapshot(false);
   }
 
-  private filteredRows(rows: RouteLogRecord[]): AdLogGroup[] {
-    const key = this.keyword.trim().toLowerCase();
+  private filteredRows(rows: RouteLogRecord[], allDomains: boolean = false): AdLogGroup[] {
+    const key = allDomains ? '' : this.keyword.trim().toLowerCase();
+    const details = !allDomains && this.detailDomain.length > 0;
     const byDomain: Map<string, AdLogGroup> = new Map();
     const groups: AdLogGroup[] = [];
     for (const row of rows) {
       if (row.interrupted) {
-        if (this.detailDomain.length === 0) { groups.push(new AdLogGroup('', row)); }
+        if (!allDomains && !details) { groups.push(new AdLogGroup('', row)); }
         continue;
       }
       const domain = FeatureModules.destinationDomain(row.destination);
       const route = this.routeKind(row);
-      if (domain.length === 0 || !domain.includes(key)
+      if (domain.length === 0 || (!allDomains && (!domain.includes(key)
         || (this.manualCandidatesOnly && !this.manualCandidates.includes(domain))
         || (this.detailDomain.length > 0 && this.detailDomain !== domain)
         || (this.selectedApp.length > 0 && this.selectedApp !== row.app)
         || (this.routeFilter.length > 0 && this.routeFilter !== route)
-        || (this.suspectedOnly && this.routeFilter !== 'blocked' && FeatureModules.adSignal(domain).length === 0)) {
+        || (this.suspectedOnly && this.routeFilter !== 'blocked' && FeatureModules.adSignal(domain).length === 0)))) {
         continue;
       }
-      let group = this.detailDomain.length === 0 ? byDomain.get(domain) : undefined;
+      let group = details ? undefined : byDomain.get(domain);
       if (group === undefined) {
         group = new AdLogGroup(domain, row);
         groups.push(group);
-        if (this.detailDomain.length === 0) { byDomain.set(domain, group); }
+        if (!details) { byDomain.set(domain, group); }
       }
       group.add(route);
     }
@@ -318,6 +335,8 @@ struct AdLogsPage {
   }
 
   private clearAdLogs(): void {
+    if (this.retestChecking || (this.capture.enabled() &&
+      (this.retestId.length > 0 || this.capture.currentCaptureId() === lastRetestCaptureId))) { return; }
     adMarks = [];
     this.marks = [];
     this.selectedMarkId = 0;
@@ -326,6 +345,8 @@ struct AdLogsPage {
     this.automaticModuleDomains = [];
     this.awaitingHomeSample = false;
     this.openingSample = [];
+    this.retestCaptureId = 0;
+    this.resetRetestResult();
     this.capture.clear();
     this.refresh();
   }
@@ -344,8 +365,13 @@ struct AdLogsPage {
   }
 
   private toggle(quick: boolean = false, manual: boolean = false, home: boolean = false): void {
-    if (this.adBusy) { return; }
+    if (this.adBusy || this.retestChecking) { return; }
     if (this.capture.enabled()) {
+      const ownerId = this.capture.currentCaptureId();
+      if (ownerId !== this.retestCaptureId && (this.retestId.length > 0 || ownerId === lastRetestCaptureId)) {
+        this.adNotice = '另一轮采集仍在进行，请返回该页或等待结束。';
+        return;
+      }
       this.capture.stop();
     } else {
       this.resetModuleSelection();
@@ -365,8 +391,7 @@ struct AdLogsPage {
       this.automaticModuleEnabled = false;
       this.automaticReadyRules = 0;
       this.automaticModuleDomains = [];
-      this.retestResult = '';
-      this.retestHits = [];
+      this.resetRetestResult();
       this.showLogDetails = !quick;
       this.adNotice = '';
       this.addedView = false;
@@ -376,13 +401,20 @@ struct AdLogsPage {
       this.keyword = '';
       this.suspectedOnly = !quick;
       this.routeFilter = '';
-      this.capture.start(getContext(this) as Context, quick ? QUICK_CAPTURE_SECONDS : 600);
+      const retest = this.retestId.length > 0 && quick;
+      this.capture.start(getContext(this) as Context, quick ? QUICK_CAPTURE_SECONDS : 600, retest);
+      if (retest) {
+        this.retestCaptureId = this.capture.currentCaptureId();
+        lastRetestCaptureId = this.retestCaptureId;
+      }
     }
     this.refresh();
   }
 
   private finishQuickCapture(): void {
-    analyzedQuickCapture = this.capture.currentCaptureId();
+    const captureId = this.capture.currentCaptureId();
+    if ((this.retestId.length > 0 || captureId === lastRetestCaptureId) && captureId !== this.retestCaptureId) { return; }
+    analyzedQuickCapture = captureId;
     const rows = this.capture.snapshot(false);
     if (this.retestId.length > 0) {
       this.finishRetest(rows);
@@ -619,7 +651,7 @@ struct AdLogsPage {
   }
 
   private async setRetestModuleEnabled(id: string, enabled: boolean): Promise<boolean> {
-    if (!id || this.adBusy || this.recording) { return false; }
+    if (!id || this.adBusy || this.recording || this.retestChecking) { return false; }
     this.adBusy = true;
     try {
       let accepted = false;
@@ -655,11 +687,23 @@ struct AdLogsPage {
 
   private async finishRetest(rows: RouteLogRecord[]): Promise<void> {
     const captureId = this.capture.currentCaptureId();
+    const ownerId = this.retestCaptureId;
+    this.retestChecking = true;
     this.retestResult = '正在核对拦截记录…';
     this.retestHits = [];
+    const observations = this.filteredRows(rows, true);
+    this.retestDomainCount = observations.length;
+    this.retestRows.replace(observations);
+    const streamOpened = this.capture.hasOpenedStream();
+    const incomplete = rows.some((row: RouteLogRecord): boolean => row.interrupted) || this.capture.omittedCount(false) > 0;
     try {
       const settings = await SettingsService.load();
-      if (captureId !== this.capture.currentCaptureId()) { return; }
+      if (ownerId !== this.retestCaptureId) { return; }
+      if (captureId !== this.capture.currentCaptureId()) {
+        this.resetRetestResult();
+        this.retestResult = '已开始另一轮采集，本次复测已结束。';
+        return;
+      }
       const state = settings.featureModules[this.retestId];
       const module = FeatureModules.list(settings.featureModules).find((item: FeatureModule): boolean => item.id === this.retestId);
       if (state?.enabled !== true || module === undefined) {
@@ -667,9 +711,25 @@ struct AdLogsPage {
         return;
       }
       const rules = FeatureModules.effectiveRules(module, state);
+      if (rules.length === 0) {
+        this.retestResult = '模块当前没有可用规则，无法判定命中。';
+        return;
+      }
+      const labels = rules.slice(0, 3).map((rule: FeatureModulePresetRule): string =>
+        (rule.suffix ? '*.' : '') + rule.domain);
+      this.retestRules = labels.join('、') + (rules.length > 3 ? ` 等 ${rules.length} 条` : '');
+      if (settings.proxyMode === 'direct' || settings.proxyMode === 'global') {
+        this.retestResult = '当前连接模式不应用模块规则，无法判定命中。';
+        return;
+      }
+      if (['saving', 'applying', 'pending', 'unsaved'].includes(this.applyStatus)) {
+        this.retestResult = '当前 VPN 的规则应用状态未确认，无法判定模块命中。';
+        return;
+      }
       const hit = new Set<string>();
       const byRule = new Map<string, AdRetestHit>();
       const passed = new Set<string>();
+      const unresolved = new Set<string>();
       const seen = new Set<string>();
       for (const row of rows) {
         const domain = FeatureModules.destinationDomain(row.destination);
@@ -683,16 +743,47 @@ struct AdLogsPage {
           const entry = byRule.get(key);
           if (entry === undefined) { byRule.set(key, new AdRetestHit(domain, row)); }
           else { entry.add(row); }
-        } else if (!row.failed && this.routeKind(row) !== 'blocked') { passed.add(domain); }
+        } else if (this.routeKind(row) === 'blocked') { unresolved.add(domain); }
+        else if (!row.failed) { passed.add(domain); }
       }
       this.retestHits = Array.from(byRule.values()).sort((a: AdRetestHit, b: AdRetestHit): number =>
         (b.last - b.first) - (a.last - a.first) || b.count - a.count);
-      const linkResult = seen.size === 0 ? '本次没有观测到该模块覆盖的域名。'
-        : `观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。`;
-      this.retestResult = linkResult + (state.fastDnsReject ? ' DNS 快速拒绝不计入连接命中，请对照实际启动用时。' : '');
+      let linkResult = `VPN 日志观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。`;
+      if (seen.size === 0) {
+        if (!streamOpened) { linkResult = '本次日志流未连接，无法判定规则命中。'; }
+        else if (observations.length > 0) { linkResult = `VPN 日志记录 ${observations.length} 个域名，模块命中 0 个。`; }
+        else if (rows.some((row: RouteLogRecord): boolean => !row.interrupted)) {
+          linkResult = '本次有连接记录，但没有可识别的域名。';
+        } else { linkResult = '本次日志流已连接，但没有记录到连接。'; }
+      }
+      if (unresolved.size > 0) {
+        linkResult += ` 另有 ${unresolved.size} 个域名出现拦截，来源未归到本模块。`;
+      }
+      if (incomplete) { linkResult += ' 采集记录不完整。'; }
+      this.retestResult = linkResult + (state.fastDnsReject ? ' 已开启 DNS 快速拒绝，连接日志无法确认 DNS 命中。' : '');
     } catch (_error) {
-      if (captureId === this.capture.currentCaptureId()) { this.retestResult = '无法读取复测结果，请重试。'; }
+      if (captureId === this.capture.currentCaptureId() && ownerId === this.retestCaptureId) {
+        this.retestResult = '无法读取复测结果，请重试。';
+      }
+    } finally {
+      this.retestChecking = false;
     }
+  }
+
+  private resetRetestResult(): void {
+    this.retestResult = '';
+    this.retestHits = [];
+    this.retestRules = '';
+    this.retestDomainCount = 0;
+    this.retestRows.replace([]);
+  }
+
+  private discardOwnedRetest(): void {
+    if (this.retestCaptureId === 0 || this.capture.currentCaptureId() !== this.retestCaptureId) { return; }
+    analyzedQuickCapture = this.retestCaptureId;
+    const running = this.capture.enabled();
+    this.retestCaptureId = 0;
+    if (running) { this.capture.discardCurrent(); }
   }
 
   private returnToRetestModule(): void {
@@ -701,11 +792,15 @@ struct AdLogsPage {
   }
 
   private cancelQuickCapture(): void {
+    if (this.retestChecking || (this.capture.currentCaptureId() !== this.retestCaptureId &&
+      (this.retestId.length > 0 || this.capture.currentCaptureId() === lastRetestCaptureId))) { return; }
     analyzedQuickCapture = this.capture.currentCaptureId();
     this.capture.discardCurrent();
     this.resetCapturedSelection();
     this.automaticModuleDomains = [];
     this.recordingHomeSample = false;
+    this.retestCaptureId = 0;
+    this.resetRetestResult();
     this.resetModuleSelection();
     this.adNotice = '已取消本次采集。';
     this.refresh();
@@ -729,6 +824,9 @@ struct AdLogsPage {
 
   private captureStatus(): string {
     if (!this.recording) { return this.statusText(); }
+    if (this.retestId.length > 0 && !this.capture.hasOpenedStream()) {
+      return this.statusText() + ' · 日志就绪后再打开目标 App';
+    }
     return this.quickCapture ? this.statusText() + ' · ' + this.secondsLeft + ' 秒'
       : this.statusText() + ' · ' + this.remainingMinutes + ' 分钟';
   }
@@ -1101,12 +1199,15 @@ struct AdLogsPage {
           MenuItem({ content: '补采首页对照' }).onClick((): void => this.toggle(true, false, true))
         }
       }
-      MenuItem({ content: this.recording ? '提前结束' : '开始 10 分钟采集' })
-        .onClick((): void => this.toggle())
+      if (this.recording || this.retestId.length === 0) {
+        MenuItem({ content: this.recording ? '提前结束' : '开始 10 分钟采集' })
+          .onClick((): void => this.toggle())
+      }
       if (this.recording && this.quickCapture) {
         MenuItem({ content: '取消本次采集' }).onClick((): void => this.cancelQuickCapture())
       }
-      MenuItem({ content: '清空日志' }).enabled(!this.adBusy && (this.hasRecords || this.marks.length > 0))
+      MenuItem({ content: '清空日志' }).enabled(!this.adBusy && !this.retestChecking &&
+        !(this.retestId.length > 0 && this.recording) && (this.hasRecords || this.marks.length > 0))
         .onClick((): void => this.clearAdLogs())
       MenuItem({ content: this.showLogDetails ? '返回简洁列表' : '高级日志' }).enabled(!this.recording && !this.selectingModule)
         .onClick((): void => {
@@ -1444,7 +1545,7 @@ struct AdLogsPage {
             if (!this.recording && !this.automaticModuleSaved) {
               Button(this.retestId.length > 0 ? '开始复测' : '重新采集')
                 .fontSize(12).height(38).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-                .enabled(!this.adBusy).onClick((): void => this.toggle(true))
+                .enabled(!this.adBusy && !this.retestChecking).onClick((): void => this.toggle(true))
             }
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ic_more')).width(18).height(18)
@@ -1472,8 +1573,12 @@ struct AdLogsPage {
             Text(this.retestResult || '开始后重新打开目标 App，观察开屏广告。复测会统计当前模块覆盖域名的命中结果。')
               .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             if (!this.recording && this.retestResult.length > 0) {
+              if (this.retestRules.length > 0) {
+                Text('复测规则 · ' + this.retestRules).fontSize(12).width('100%')
+                  .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              }
               Row({ space: 8 }) {
-                Button('停用模块').height(40).layoutWeight(1).enabled(!this.adBusy)
+                Button('停用模块').height(40).layoutWeight(1).enabled(!this.adBusy && !this.retestChecking)
                   .onClick((): void => { this.setRetestModuleEnabled(this.retestId, false); })
                 Button('返回模块').height(40).layoutWeight(1).enabled(!this.adBusy)
                   .onClick((): void => this.returnToRetestModule())
@@ -1502,6 +1607,22 @@ struct AdLogsPage {
                         .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
                     }
                   }, (entry: AdRetestHit): string => `${entry.domain}|${entry.row.rule}`)
+                }.width('100%').layoutWeight(1)
+              } else if (this.retestDomainCount > 0 && !this.showLogDetails) {
+                Text('本轮 VPN 日志中的域名').fontSize(14).fontWeight(FontWeight.Medium).width('100%')
+                  .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                List({ space: 6 }) {
+                  LazyForEach(this.retestRows, (entry: AdLogGroup) => {
+                    ListItem() {
+                      Column({ space: 4 }) {
+                        Text(entry.domain).fontSize(14).width('100%')
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text(entry.summary() + ' · ' + this.timeLabel(entry.latest.receivedAt))
+                          .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                      }.width('100%').padding(10).borderRadius(10)
+                        .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                    }
+                  }, (entry: AdLogGroup): string => `${entry.domain}|${entry.latest.id}`)
                 }.width('100%').layoutWeight(1)
               }
             }

@@ -35,6 +35,7 @@ export class RouteLogCapture {
   private retryCount: number = 0;
   private openedAt: number = 0;
   private openedDuringCapture: boolean = false;
+  private startWindowOnOpen: boolean = false;
   private failure: string = '';
   private rowId: number = 0;
   private captureId: number = 0;
@@ -58,6 +59,7 @@ export class RouteLogCapture {
   currentCaptureId(): number { return this.captureId; }
   timedOut(): boolean { return this.expired; }
   captureDurationSeconds(): number { return this.durationSeconds; }
+  hasOpenedStream(): boolean { return this.openedDuringCapture; }
   remainingSeconds(): number {
     return this.requested ? Math.max(0, Math.ceil((this.deadline - Date.now()) / 1000)) : 0;
   }
@@ -104,7 +106,7 @@ export class RouteLogCapture {
     return this.stream.phase();
   }
 
-  start(context: Context, seconds: number = CAPTURE_MINUTES * 60): void {
+  start(context: Context, seconds: number = CAPTURE_MINUTES * 60, startWindowOnOpen: boolean = false): void {
     if (this.requested) { return; }
     this.context = context;
     this.captureId++;
@@ -113,11 +115,12 @@ export class RouteLogCapture {
     this.requested = true;
     this.expired = false;
     this.gapOpen = false;
+    this.startWindowOnOpen = startWindowOnOpen;
+    this.openedDuringCapture = false;
     this.durationSeconds = Number.isFinite(seconds) ? Math.min(CAPTURE_MINUTES * 60, Math.max(1, Math.floor(seconds)))
       : CAPTURE_MINUTES * 60;
     this.deadline = Date.now() + this.durationSeconds * 1000;
     this.updateCountdown();
-    this.openedDuringCapture = false;
     this.retryCount = 0;
     this.eventToken = ConnectionEvents.subscribe((event: ConnEvent): void => {
       if (event.kind === ConnEventKind.TRAFFIC && this.waitingForTunnel) { this.refresh(); }
@@ -218,8 +221,14 @@ export class RouteLogCapture {
   private onStreamPhase(): void {
     const phase = this.stream.phase();
     if (phase === 'open') {
+      if (!this.requested || this.expireIfDue()) { return; }
       this.clearHandshakeTimeout();
       this.openedAt = Date.now();
+      if (this.startWindowOnOpen && !this.openedDuringCapture) {
+        if (this.expiryTimer >= 0) { clearTimeout(this.expiryTimer); this.expiryTimer = -1; }
+        this.deadline = this.openedAt + this.durationSeconds * 1000;
+        this.updateCountdown();
+      }
       this.openedDuringCapture = true;
       this.gapOpen = false;
       this.failure = '';
