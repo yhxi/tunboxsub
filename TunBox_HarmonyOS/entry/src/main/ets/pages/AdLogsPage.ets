@@ -31,6 +31,7 @@ class AdLogMark {
 class AdRetestHit {
   readonly domain: string;
   readonly row: RouteLogRecord;
+  private readonly records: RouteLogRecord[] = [];
   count: number = 1;
   first: number;
   last: number;
@@ -40,12 +41,23 @@ class AdRetestHit {
     this.row = row;
     this.first = row.receivedAt;
     this.last = row.receivedAt;
+    this.records.push(row);
   }
 
-  add(time: number): void {
+  add(row: RouteLogRecord): void {
     this.count++;
-    this.first = Math.min(this.first, time);
-    this.last = Math.max(this.last, time);
+    this.first = Math.min(this.first, row.receivedAt);
+    this.last = Math.max(this.last, row.receivedAt);
+    this.records.push(row);
+  }
+
+  timing(): string {
+    const sorted = this.records.slice().sort((a: RouteLogRecord, b: RouteLogRecord): number =>
+      a.receivedAt - b.receivedAt);
+    const labels = sorted.slice(0, 5).map((entry: RouteLogRecord): string =>
+      (entry.network ? entry.network + ' ' : '') + '+' + ((entry.receivedAt - this.first) / 1000).toFixed(1) + '秒');
+    if (sorted.length > 5) { labels.push('另有 ' + (sorted.length - 5) + ' 次'); }
+    return labels.join(' · ');
   }
 }
 
@@ -670,7 +682,7 @@ struct AdLogsPage {
           const key = `${domain}|${row.rule}`;
           const entry = byRule.get(key);
           if (entry === undefined) { byRule.set(key, new AdRetestHit(domain, row)); }
-          else { entry.add(row.receivedAt); }
+          else { entry.add(row); }
         } else if (!row.failed && this.routeKind(row) !== 'blocked') { passed.add(domain); }
       }
       this.retestHits = Array.from(byRule.values()).sort((a: AdRetestHit, b: AdRetestHit): number =>
@@ -1479,6 +1491,10 @@ struct AdLogsPage {
                           Text(`命中 ${entry.count} 次 · ${this.timeLabel(entry.first)}` +
                             (entry.count > 1 ? `–${this.timeLabel(entry.last)}` : ''))
                             .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                          if (entry.count > 1) {
+                            Text(entry.timing()).fontSize(12).width('100%')
+                              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                          }
                         }.layoutWeight(1)
                         Button('查看规则').height(36).fontSize(12).enabled(!this.adBusy)
                           .onClick((): void => { this.inspectBlockedRule(entry.row, this.retestId); })
