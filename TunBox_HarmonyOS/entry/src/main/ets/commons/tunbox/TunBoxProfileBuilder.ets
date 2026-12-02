@@ -76,6 +76,7 @@ export class TunBoxProfileInput {
   dnsOverrideEnabled: boolean = true;
   /** TUN 开关（测速核 false）。 */
   tunEnabled: boolean = true;
+  fastAdDnsDomains: string[] = [];
   /** 废弃（FlClash 无 dns.ipv6 强改；保留字段仅供旧调用点赋值，构建器不再使用）。 */
   ipv6Enabled: boolean = true;
   /** TUN mtu（与 VpnExtensionAbility 同源）。 */
@@ -921,6 +922,7 @@ export class TunBoxProfileBuilder {
     if (overridesDns !== null) {
       rawDns = TunBoxProfileBuilder.mergeDnsOverride(rawDns, overridesDns);
     }
+    if (input.tunEnabled) { TunBoxProfileBuilder.applyFastAdDns(rawDns, input.fastAdDnsDomains); }
     raw['dns'] = rawDns;
     applied.push('dns');
     if (input.appendSystemDns) {
@@ -1098,6 +1100,32 @@ export class TunBoxProfileBuilder {
       merged[key] = value;
     }
     return merged;
+  }
+
+  private static applyFastAdDns(dns: Record<string, Object>, domains: string[]): void {
+    if (domains.length === 0 || dns['enable'] !== true) { return; }
+    const fakeIp = dns['enhanced-mode'] === 'fake-ip';
+    const filterMode = dns['fake-ip-filter-mode'] ?? 'blacklist';
+    if (fakeIp && filterMode !== 'blacklist') { return; }
+
+    const policy: Record<string, Object> = {};
+    for (const domain of domains) {
+      policy[domain] = 'rcode://name_error';
+    }
+    const existing = mapOf(dns['nameserver-policy']);
+    if (existing !== null) {
+      for (const key of Object.keys(existing)) {
+        // Exact app entries go before any profile RuleSet matcher. Keep other keys in profile order.
+        const parts = key.includes(':') ? [key] : key.split(',').filter((item: string): boolean =>
+          !domains.includes(item.toLowerCase().replace(/\.$/, '')));
+        if (parts.length > 0) { policy[parts.join(',')] = existing[key]; }
+      }
+    }
+    dns['nameserver-policy'] = policy;
+    // Fake-IP synthesis happens before nameserver-policy, so exclude the exact DNS names here.
+    if (fakeIp) {
+      dns['fake-ip-filter'] = Array.from(new Set<string>(stringListOf(dns['fake-ip-filter']).concat(domains)));
+    }
   }
 
   /**

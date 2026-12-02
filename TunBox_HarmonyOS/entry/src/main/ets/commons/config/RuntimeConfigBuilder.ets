@@ -73,6 +73,7 @@ import { ProxyGroup } from '../models/ProxyGroup';
 import { AppSettings, AutoSelectModes } from '../models/AppSettings';
 import { SubDnsUpstream } from '../models/SubDnsUpstream';
 import { ClashConfigGenerator } from '../services/ClashConfigGenerator';
+import { FeatureModules } from '../services/FeatureModules';
 import { SubscriptionDomainRule } from '../services/SubscriptionDomainRule';
 import { ProfileProxyChain } from '../services/ProfileProxyChain';
 import { DoHResolver } from '../services/DoHResolver';
@@ -581,6 +582,10 @@ export class RuntimeConfigBuilder {
       input.proxyChain = profile.proxyChain;
       input.dnsOverrideEnabled = profile.settings.dnsOverrideEnabled !== false;
       input.tunEnabled = tunEnabled;
+      if (tunEnabled) {
+        input.fastAdDnsDomains = FeatureModules.fastDnsDomains(profile.settings,
+          profile.nodes.map((endpoint: ProxyNode): string => endpoint.server));
+      }
       input.ipv6Enabled = ipv6Enabled;
       input.mtu = BASE_MTU;
       input.useSmart = options.useSmart;

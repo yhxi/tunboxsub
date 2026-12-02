@@ -72,6 +72,7 @@ export class FeatureModuleSetting {
   sourceUrl: string = '';
   sourceRuleKeys: string[] | null = null;
   enabled: boolean = false;
+  fastDnsReject: boolean = false;
   domains: string[] = [];
   presetRules: FeatureModulePresetRule[] | null = null;
 }
@@ -699,6 +700,7 @@ export class AppSettings {
         module.updatedAt = typeof stored.updatedAt === 'number' && Number.isFinite(stored.updatedAt)
           && stored.updatedAt > 0 && stored.updatedAt <= 8640000000000000 ? stored.updatedAt : 0;
         module.origin = ['github', 'file', 'manual', 'capture'].includes(stored.origin) ? stored.origin : '';
+        module.fastDnsReject = module.origin === 'capture' && stored.fastDnsReject === true;
         module.sourceUrl = typeof stored.sourceUrl === 'string' ? stored.sourceUrl.slice(0, 2048) : '';
         if (Array.isArray(stored.sourceRuleKeys)) {
           module.sourceRuleKeys = stored.sourceRuleKeys.slice(0, FeatureModuleSetting.MAX_PRESET_RULES)

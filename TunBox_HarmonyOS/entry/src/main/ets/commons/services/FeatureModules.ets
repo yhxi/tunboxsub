@@ -1,4 +1,4 @@
-import { FeatureModulePresetRule, FeatureModuleSetting } from '../models/AppSettings';
+import { AppSettings, FeatureModulePresetRule, FeatureModuleSetting } from '../models/AppSettings';
 import { SiteRoutingPolicy } from './SiteRoutingPolicy';
 
 export class FeatureModule {
@@ -110,6 +110,23 @@ export class FeatureModules {
       }
     }
     return active;
+  }
+
+  static fastDnsDomains(settings: AppSettings, proxyServers: string[]): string[] {
+    if (settings.proxyMode === 'direct' || settings.proxyMode === 'global') { return []; }
+    const exceptions = FeatureModules.normalizedDomains(settings.forceDirectSites.concat(settings.forceProxySites,
+      settings.forceBlockSites));
+    const endpoints = new Set<string>(FeatureModules.normalizedDomains(proxyServers));
+    const domains = new Set<string>();
+    for (const module of FeatureModules.list(settings.featureModules)) {
+      const state = settings.featureModules[module.id];
+      if (!module.generated || !state?.enabled || state.origin !== 'capture' || !state.fastDnsReject) { continue; }
+      for (const rule of FeatureModules.effectiveRules(module, state)) {
+        if (!rule.suffix && !endpoints.has(rule.domain) && !exceptions.some((host: string): boolean =>
+          FeatureModules.matchesSuffix(rule.domain, host))) { domains.add(rule.domain); }
+      }
+    }
+    return Array.from(domains);
   }
 
   static normalizedDomains(domains: string[]): string[] {

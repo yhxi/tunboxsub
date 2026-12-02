@@ -301,8 +301,10 @@ export class ClashConfigGenerator {
     // 这里把那个不变量在多订阅合并下还原出来。
     const subDnsUpstreamPolicies = ClashConfigGenerator.normalizeDnsUpstreams(subscriptionDnsUpstreams, allNodes);
     const subDnsPolicies = ClashConfigGenerator.normalizeDnsPolicies(subscriptionDnsPolicies, allNodes);
+    const fastAdDns = tunEnabled && useDefaultRouting ? FeatureModules.fastDnsDomains(settings,
+      allNodes.concat(selectedNode).map((node: ProxyNode): string => node.server)) : [];
     ClashConfigGenerator.pushDnsSection(lines, settings, dnsPort, useGeoip, ipv6Enabled, blockSites,
-      subDnsUpstreamPolicies, subDnsPolicies);
+      subDnsUpstreamPolicies, subDnsPolicies, fastAdDns);
     // ── 域名嗅探（对齐 Clash Verge / FlClash 默认开启的 sniffer）──────────────
     // ── 澄清：redir-host（2026-10-21 起）下内核拿到的是**真实**目标 IP，
     // DOMAIN 类规则靠 redir-host 映射（dns/middleware.go:99 withMapping 记录 IP→域名）
@@ -1094,7 +1096,7 @@ export class ClashConfigGenerator {
    */
   private static pushDnsSection(lines: string[], settings: AppSettings, dnsPort: number,
     useGeoip: boolean, ipv6Enabled: boolean, blockSites: string[],
-    subDnsUpstreams: SubDnsUpstreamPolicy[] = [], subDnsPolicies: string[][] = []): void {
+    subDnsUpstreams: SubDnsUpstreamPolicy[] = [], subDnsPolicies: string[][] = [], fastAdDns: string[] = []): void {
     lines.push('dns:');
     lines.push('  enable: true');
     lines.push(`  listen: 127.0.0.1:${dnsPort}`);
@@ -1248,6 +1250,9 @@ export class ClashConfigGenerator {
     for (const site of blockSites) {
       lines.push(`    "+.${site}": rcode://refused`);
     }
+    for (const domain of fastAdDns) {
+      lines.push(`    "${domain}": rcode://name_error`);
+    }
     // ── 订阅自带的入口域名策略（2026-10-20「测速全部超时」定案）──
     // 订阅2（pronetwork 系面板）没有 `proxy-server-nameserver`，它靠
     // `nameserver-policy` 把 `+.jushuitan.com` 这类入口域名指向自家私有 DoH；
@@ -1264,6 +1269,9 @@ export class ClashConfigGenerator {
     usedPolicySuffixes.add('+.gov.cn');
     for (const site of blockSites) {
       usedPolicySuffixes.add(`+.${site}`);
+    }
+    for (const domain of fastAdDns) {
+      usedPolicySuffixes.add(domain);
     }
     // 同一后缀可能有多个上游（机场给两个私有 DoH 互为冗余）→ 合并成**一个**
     // YAML 键 + 多值列表（重复键会被内核整份拒载，绝不能逐条 push 同名键）。
@@ -1361,6 +1369,9 @@ export class ClashConfigGenerator {
     lines.push('    - "+.arpa"');
     lines.push('    - "+.in-addr.arpa"');
     lines.push('    - "+.ip6.arpa"');
+    for (const domain of fastAdDns) {
+      lines.push(`    - "${domain}"`);
+    }
     lines.push('');
   }
 

@@ -28,6 +28,27 @@ class AdLogMark {
   label: string = '';
 }
 
+class AdRetestHit {
+  readonly domain: string;
+  readonly row: RouteLogRecord;
+  count: number = 1;
+  first: number;
+  last: number;
+
+  constructor(domain: string, row: RouteLogRecord) {
+    this.domain = domain;
+    this.row = row;
+    this.first = row.receivedAt;
+    this.last = row.receivedAt;
+  }
+
+  add(time: number): void {
+    this.count++;
+    this.first = Math.min(this.first, time);
+    this.last = Math.max(this.last, time);
+  }
+}
+
 class AdLogGroup {
   readonly domain: string;
   readonly latest: RouteLogRecord;
@@ -124,6 +145,7 @@ struct AdLogsPage {
   @State private automaticModuleDomains: string[] = [];
   @State private retestId: string = '';
   @State private retestResult: string = '';
+  @State private retestHits: AdRetestHit[] = [];
   @State private secondsLeft: number = 0;
   @State private marks: AdLogMark[] = [];
   @State private selectedMarkId: number = 0;
@@ -332,6 +354,7 @@ struct AdLogsPage {
       this.automaticReadyRules = 0;
       this.automaticModuleDomains = [];
       this.retestResult = '';
+      this.retestHits = [];
       this.showLogDetails = !quick;
       this.adNotice = '';
       this.addedView = false;
@@ -605,7 +628,10 @@ struct AdLogsPage {
       const applied = await FeatureRuleApply.save(true, 'ad-capture-retest');
       this.adNotice = applied.message;
       if (applied.pending) { return false; }
-      if (!enabled) { this.retestResult = '已停用该模块。'; }
+      if (!enabled) {
+        this.retestResult = '已停用该模块。';
+        this.retestHits = [];
+      }
       return true;
     } catch (_error) {
       this.adNotice = '模块状态未确认，请重试。';
@@ -618,6 +644,7 @@ struct AdLogsPage {
   private async finishRetest(rows: RouteLogRecord[]): Promise<void> {
     const captureId = this.capture.currentCaptureId();
     this.retestResult = '正在核对拦截记录…';
+    this.retestHits = [];
     try {
       const settings = await SettingsService.load();
       if (captureId !== this.capture.currentCaptureId()) { return; }
@@ -629,6 +656,7 @@ struct AdLogsPage {
       }
       const rules = FeatureModules.effectiveRules(module, state);
       const hit = new Set<string>();
+      const byRule = new Map<string, AdRetestHit>();
       const passed = new Set<string>();
       const seen = new Set<string>();
       for (const row of rows) {
@@ -637,13 +665,19 @@ struct AdLogsPage {
           FeatureModules.ruleMatches(rule, domain))) { continue; }
         seen.add(domain);
         const origin = this.routeKind(row) === 'blocked' ? RouteLogAdRules.locate(settings, row.destination, row.rule) : null;
-        if (origin !== null && rules.some((rule: FeatureModulePresetRule): boolean =>
-          rule.domain === origin.domain && rule.suffix === origin.suffix)) {
+        if (origin?.moduleId === this.retestId) {
           hit.add(domain);
+          const key = `${domain}|${row.rule}`;
+          const entry = byRule.get(key);
+          if (entry === undefined) { byRule.set(key, new AdRetestHit(domain, row)); }
+          else { entry.add(row.receivedAt); }
         } else if (!row.failed && this.routeKind(row) !== 'blocked') { passed.add(domain); }
       }
-      this.retestResult = seen.size === 0 ? '本次没有观测到该模块覆盖的域名。'
-        : `观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。请对照开屏结果。`;
+      this.retestHits = Array.from(byRule.values()).sort((a: AdRetestHit, b: AdRetestHit): number =>
+        (b.last - b.first) - (a.last - a.first) || b.count - a.count);
+      const linkResult = seen.size === 0 ? '本次没有观测到该模块覆盖的域名。'
+        : `观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。`;
+      this.retestResult = linkResult + (state.fastDnsReject ? ' DNS 快速拒绝不计入连接命中，请对照实际启动用时。' : '');
     } catch (_error) {
       if (captureId === this.capture.currentCaptureId()) { this.retestResult = '无法读取复测结果，请重试。'; }
     }
@@ -899,13 +933,17 @@ struct AdLogsPage {
     }
   }
 
-  private async inspectBlockedRule(row: RouteLogRecord): Promise<void> {
+  private async inspectBlockedRule(row: RouteLogRecord, expectedModuleId: string = ''): Promise<void> {
     if (this.adBusy) { return; }
     this.adBusy = true;
     try {
       await SettingsService.init(getContext(this) as Context);
       const settings = await SettingsService.load();
       const origin = RouteLogAdRules.locate(settings, row.destination, row.rule);
+      if (expectedModuleId && origin?.moduleId !== expectedModuleId) {
+        this.adNotice = '规则来源已变化，请重新复测。';
+        return;
+      }
       const buttons: promptAction.Button[] = [
         { text: '关闭', color: $r('app.color.ui_text_secondary') }
       ];
@@ -933,6 +971,9 @@ struct AdLogsPage {
         const result = await RouteLogAdRules.disableMatched(origin, row.destination, row.rule);
         this.adNotice = result.message;
         if (result.changed) {
+          if (expectedModuleId) {
+            this.retestHits = this.retestHits.filter((entry: AdRetestHit): boolean => entry.row.rule !== row.rule);
+          }
           this.pendingApplyDestination = result.pending ? row.destination : '';
           if (this.adUndo?.moduleId === origin.moduleId && this.adUndo?.domain === origin.domain) { this.adUndo = null; }
           if (this.addedView) { await this.loadAdCollection(); }
@@ -1425,6 +1466,28 @@ struct AdLogsPage {
                 Button('返回模块').height(40).layoutWeight(1).enabled(!this.adBusy)
                   .onClick((): void => this.returnToRetestModule())
               }.width('100%')
+              if (this.retestHits.length > 0) {
+                Text('启动卡顿时，可停用一条命中规则后重新复测。')
+                  .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                List({ space: 6 }) {
+                  ForEach(this.retestHits, (entry: AdRetestHit) => {
+                    ListItem() {
+                      Row({ space: 8 }) {
+                        Column({ space: 4 }) {
+                          Text(entry.domain).fontSize(14).width('100%')
+                            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                          Text(`命中 ${entry.count} 次 · ${this.timeLabel(entry.first)}` +
+                            (entry.count > 1 ? `–${this.timeLabel(entry.last)}` : ''))
+                            .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                        }.layoutWeight(1)
+                        Button('查看规则').height(36).fontSize(12).enabled(!this.adBusy)
+                          .onClick((): void => { this.inspectBlockedRule(entry.row, this.retestId); })
+                      }.width('100%').padding(10).borderRadius(10)
+                        .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                    }
+                  }, (entry: AdRetestHit): string => `${entry.domain}|${entry.row.rule}`)
+                }.width('100%').layoutWeight(1)
+              }
             }
           }
           if (this.hasRecords && this.quickCapture && !this.showLogDetails && this.retestId.length === 0) {

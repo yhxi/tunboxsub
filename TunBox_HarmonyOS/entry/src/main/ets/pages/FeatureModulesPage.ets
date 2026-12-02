@@ -198,7 +198,7 @@ struct FeatureModulesPage {
   }
 
   private async save(module: FeatureModule, enabled: boolean | null, remove: string = '',
-    deleteModule: boolean = false): Promise<boolean> {
+    deleteModule: boolean = false, fastDnsReject: boolean | null = null): Promise<boolean> {
     if (!this.ready || this.busy || this.pendingWrite) { return false; }
     this.busy = true;
     this.notice = '正在保存…';
@@ -206,6 +206,7 @@ struct FeatureModulesPage {
     try {
       await SettingsService.patchSettings((current: AppSettings): boolean => {
         const before = current.featureModules[module.id] ?? new FeatureModuleSetting();
+        if (fastDnsReject !== null && (!module.generated || before.origin !== 'capture')) { return false; }
         if (deleteModule) {
           runtimeChanged = before.enabled;
           const remaining: Record<string, FeatureModuleSetting> = {};
@@ -217,10 +218,13 @@ struct FeatureModulesPage {
         }
         const oldEnabled = before.enabled;
         const oldDomains = before.domains.join('\n');
+        const oldFastDnsReject = before.fastDnsReject;
         before.enabled = enabled ?? before.enabled;
+        before.fastDnsReject = fastDnsReject ?? before.fastDnsReject;
         before.domains = before.domains.filter((domain: string): boolean => domain !== remove);
         if (module.generated && FeatureModules.effectiveRules(module, before).length === 0) { before.enabled = false; }
-        runtimeChanged = oldEnabled !== before.enabled || (before.enabled && oldDomains !== before.domains.join('\n'));
+        runtimeChanged = oldEnabled !== before.enabled || (before.enabled &&
+          (oldDomains !== before.domains.join('\n') || oldFastDnsReject !== before.fastDnsReject));
         before.updatedAt = Date.now();
         current.featureModules[module.id] = before;
         return true;
@@ -442,6 +446,20 @@ struct FeatureModulesPage {
         Button('复测拦截').height(40).width('100%').fontSize(13)
           .enabled(this.ready && !this.busy && !this.pendingWrite)
           .onClick((): void => { this.openModuleRetest(module.id); })
+      }
+      if (module.generated && this.modules[module.id]?.origin === 'capture') {
+        Row({ space: 10 }) {
+          Column({ space: 4 }) {
+            Text('DNS 快速拒绝').fontSize(14).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            Text('适合拦截后启动变慢的情况，仅用于精确域名。').fontSize(12).width('100%')
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          }.layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.modules[module.id]?.fastDnsReject === true })
+            .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
+            .accessibilityText('DNS 快速拒绝')
+            .enabled(this.ready && !this.busy && !this.pendingWrite)
+            .onChange((checked: boolean): void => { this.save(module, null, '', false, checked); })
+        }.width('100%')
       }
       Row({ space: 6 }) {
         Button('编辑规则').height(40).layoutWeight(1).fontSize(12).enabled(this.ready && !this.busy && !this.pendingWrite)
