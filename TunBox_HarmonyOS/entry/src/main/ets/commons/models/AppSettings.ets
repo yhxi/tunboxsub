@@ -715,6 +715,14 @@ export class AppSettings {
             .map((rule: FeatureModulePresetRule): FeatureModulePresetRule =>
               new FeatureModulePresetRule(rule.domain, rule.suffix, rule.enabled));
         }
+        if (id.startsWith('capture-') && module.origin === 'capture' &&
+          (module.description.startsWith('按本次开屏前后的连接筛出 ') ||
+            module.description.startsWith('开屏与首页对照筛出 ') ||
+            /^自动筛出 \d+ 个仅在开屏阶段观察到的域名/.test(module.description))) {
+          module.enabled = false;
+          module.presetRules?.forEach((rule: FeatureModulePresetRule): void => { rule.enabled = false; });
+          module.description = '旧版开屏候选已暂停。请检查规则后逐条开启。';
+        }
         s.featureModules[id] = module;
       }
     }

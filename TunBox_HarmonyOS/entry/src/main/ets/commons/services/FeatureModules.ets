@@ -139,7 +139,7 @@ export class FeatureModules {
     return rule.suffix ? FeatureModules.matchesSuffix(domain, rule.domain) : domain === rule.domain;
   }
 
-  static adSignal(destination: string): string {
+  static knownAdSignal(destination: string): string {
     const domain = FeatureModules.destinationDomain(destination);
     if (domain.length === 0 || FeatureModules.protectsPlayback(domain)) { return ''; }
     const host = domain.split('.')[0];
@@ -156,6 +156,14 @@ export class FeatureModules {
     if (FeatureModules.AD_NETWORKS.some((suffix: string): boolean => FeatureModules.matchesSuffix(domain, suffix))) {
       return '常见广告平台域名';
     }
+    return '';
+  }
+
+  static adSignal(destination: string): string {
+    const domain = FeatureModules.destinationDomain(destination);
+    if (!domain || FeatureModules.protectsPlayback(domain)) { return ''; }
+    const known = FeatureModules.knownAdSignal(domain);
+    if (known.length > 0) { return known; }
     if (/(?:^|[.-])(?:ads?\d*|adserver\d*|adserving|adnetwork|adsdk|adx|adtech|adtrack|pagead|googleads|admob|prebid)(?=[.-])/
       .test(domain)) {
       return '域名含广告相关字段';
