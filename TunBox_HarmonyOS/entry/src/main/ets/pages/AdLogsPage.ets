@@ -4,6 +4,7 @@ import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
 import { AppSettings, FeatureModulePresetRule, FeatureModuleSetting } from '../commons/models/AppSettings';
 import { AdStartupReview } from '../commons/services/AdStartupReview';
+import { CaptureAdCatalog } from '../commons/services/CaptureAdCatalog';
 import { FeatureModule, FeatureModules } from '../commons/services/FeatureModules';
 import { FeatureRuleApply } from '../commons/services/FeatureRuleApply';
 import { FeatureModuleWorkspace, ModuleImportParams } from '../commons/services/FeatureModuleWorkspace';
@@ -111,6 +112,8 @@ struct AdLogsPage {
   @State private showLogDetails: boolean = false;
   @State private compactDetails: boolean = false;
   @State private captureSelection: string[] = [];
+  @State private catalogMatches: string[] = [];
+  @State private autoSelecting: boolean = false;
   @State private automaticModuleId: string = '';
   @State private automaticModuleSaved: boolean = false;
   @State private automaticModuleEnabled: boolean = false;
@@ -137,6 +140,7 @@ struct AdLogsPage {
   private manualCandidates: string[] = [];
   private openingSample: RouteLogRecord[] = [];
   private openingApp: string = '';
+  private autoSelectionEpoch: number = 0;
   private startedFromEntry: boolean = false;
   private detectedApp: string = '';
   private appNameHint: string = '';
@@ -210,7 +214,7 @@ struct AdLogsPage {
 
   private captureDomainRank(domain: string): number {
     if (domain.length === 0 || FeatureModules.protectsRule(domain, false)) { return 0; }
-    if (FeatureModules.knownAdSignal(domain).length > 0) { return 2; }
+    if (this.catalogMatches.includes(domain) || FeatureModules.knownAdSignal(domain).length > 0) { return 2; }
     return this.captureDomainHasAdText(domain) || this.automaticModuleDomains.includes(domain)
       || FeatureModules.adSignal(domain).length > 0 ? 1 : 0;
   }
@@ -220,7 +224,7 @@ struct AdLogsPage {
   }
 
   private latestReviewRows(): RouteLogRecord[] {
-    return !this.awaitingHomeSample && !this.recordingHomeSample && this.openingSample.length > 0
+    return !this.recordingHomeSample && this.openingSample.length > 0
       ? this.openingSample : this.capture.snapshot(false);
   }
 
@@ -284,7 +288,7 @@ struct AdLogsPage {
     this.marks = [];
     this.selectedMarkId = 0;
     this.detailDomain = '';
-    this.captureSelection = [];
+    this.resetCapturedSelection();
     this.automaticModuleDomains = [];
     this.awaitingHomeSample = false;
     this.openingSample = [];
@@ -311,7 +315,7 @@ struct AdLogsPage {
       this.capture.stop();
     } else {
       this.resetModuleSelection();
-      this.captureSelection = [];
+      this.resetCapturedSelection();
       this.compactDetails = false;
       this.recordingHomeSample = quick && home && this.awaitingHomeSample;
       if (!this.recordingHomeSample) {
@@ -423,11 +427,11 @@ struct AdLogsPage {
       return;
     }
     const candidates = AdStartupReview.compare(this.openingSample, rows, this.openingApp);
+    this.awaitingHomeSample = false;
     if (candidates.length === 0) {
       this.adNotice = '两轮记录没有筛出可单独拦截的域名。可以重采开屏，或改用手动采集。';
       return;
     }
-    this.awaitingHomeSample = false;
     this.createAutomaticDraft(candidates, this.openingApp, this.openingSample);
   }
 
@@ -451,8 +455,66 @@ struct AdLogsPage {
     }
   }
 
+  private resetCapturedSelection(): void {
+    this.autoSelectionEpoch++;
+    this.autoSelecting = false;
+    this.captureSelection = [];
+    this.catalogMatches = [];
+  }
+
+  private async autoSelectCapturedDomains(): Promise<void> {
+    if (this.autoSelecting || this.adBusy || this.automaticModuleSaved || this.recordingHomeSample ||
+      this.retestId.length > 0 || this.latestReviewRows().length === 0) { return; }
+    const epoch = this.autoSelectionEpoch;
+    const captureId = this.capture.currentCaptureId();
+    this.autoSelecting = true;
+    this.adNotice = '';
+    try {
+      const settings = await SettingsService.load();
+      const catalog = await CaptureAdCatalog.load();
+      if (epoch !== this.autoSelectionEpoch || captureId !== this.capture.currentCaptureId()) { return; }
+      const configured = FeatureModules.normalizedDomains(settings.forceDirectSites.concat(settings.forceProxySites));
+      const rows = this.latestReviewRows();
+      const excluded = new Set<string>();
+      if (rows === this.openingSample && !this.awaitingHomeSample) {
+        for (const row of this.capture.snapshot(false)) {
+          excluded.add(FeatureModules.destinationDomain(row.destination));
+        }
+      }
+      const observed = new Set<string>();
+      for (const row of rows) {
+        if (row.interrupted || (this.selectedApp.length > 0 && row.app !== this.selectedApp)) { continue; }
+        const domain = FeatureModules.destinationDomain(row.destination);
+        if (!domain) { continue; }
+        if (this.routeKind(row) === 'blocked') { excluded.add(domain); }
+        else if (!row.failed) { observed.add(domain); }
+      }
+      const builtIn: string[] = [];
+      const listed: string[] = [];
+      for (const domain of observed) {
+        if (excluded.has(domain) || FeatureModules.protectsRule(domain, false) || catalog?.excludes(domain) ||
+          configured.some((host: string): boolean => FeatureModules.matchesSuffix(domain, host))) { continue; }
+        if (catalog?.matches(domain)) { listed.push(domain); }
+        else if (FeatureModules.knownAdSignal(domain).length > 0) { builtIn.push(domain); }
+      }
+      this.catalogMatches = listed;
+      const candidates = builtIn.concat(listed);
+      const additions = candidates.filter((domain: string): boolean => !this.captureSelection.includes(domain))
+        .slice(0, FeatureModuleSetting.MAX_DOMAINS - this.captureSelection.length);
+      this.captureSelection = this.captureSelection.concat(additions);
+      this.refresh();
+      const message = additions.length > 0 ? `已自动选中 ${additions.length} 个候选`
+        : candidates.length > 0 ? '没有新增候选' : '未匹配到可自动选中的域名';
+      this.adNotice = message + (catalog === null ? '。GitHub 规则库暂不可用，本次使用内置特征。' : '。');
+    } catch (_error) {
+      if (epoch === this.autoSelectionEpoch) { this.adNotice = '自动选择未完成，请重试。'; }
+    } finally {
+      if (epoch === this.autoSelectionEpoch) { this.autoSelecting = false; }
+    }
+  }
+
   private generateCapturedModule(): void {
-    if (this.adBusy || this.automaticModuleSaved || this.captureSelection.length === 0) { return; }
+    if (this.adBusy || this.autoSelecting || this.automaticModuleSaved || this.captureSelection.length === 0) { return; }
     if (this.recording) { this.toggle(true); }
     const rows = this.latestReviewRows();
     const observed = new Set(rows.filter((row: RouteLogRecord): boolean => !row.interrupted)
@@ -483,7 +545,7 @@ struct AdLogsPage {
       }
       const details = new FeatureModuleSetting();
       details.origin = 'capture';
-      details.description = `从采集记录中手动选择的 ${rules.length} 条精确域名规则。`;
+      details.description = `从采集记录中选择的 ${rules.length} 条精确域名规则。`;
       const saved = await RouteLogAdRules.create(id, this.automaticModuleTitle, [], rules, '', details);
       if (!saved) {
         // Persist the same card when an earlier attempt changed memory but failed to flush.
@@ -595,7 +657,7 @@ struct AdLogsPage {
   private cancelQuickCapture(): void {
     analyzedQuickCapture = this.capture.currentCaptureId();
     this.capture.discardCurrent();
-    this.captureSelection = [];
+    this.resetCapturedSelection();
     this.automaticModuleDomains = [];
     this.recordingHomeSample = false;
     this.resetModuleSelection();
@@ -1023,9 +1085,16 @@ struct AdLogsPage {
           }
         }.width('100%')
       } else if (!this.adBusy) {
-        Button('生成模块').width('100%').height(44).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-          .enabled(this.captureSelection.length > 0)
-          .onClick((): void => this.generateCapturedModule())
+        Row({ space: 8 }) {
+          Button(this.autoSelecting ? '匹配中…' : '自动选择').height(44).layoutWeight(1)
+            .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+            .fontColor(TunBoxColors.primaryFor(this.themeRevision))
+            .enabled(this.domainCount > 0 && !this.autoSelecting)
+            .onClick((): void => { this.autoSelectCapturedDomains(); })
+          Button('生成模块').height(44).layoutWeight(1).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+            .enabled(this.captureSelection.length > 0 && !this.autoSelecting)
+            .onClick((): void => this.generateCapturedModule())
+        }.width('100%')
       }
     }.width('100%').padding(14).borderRadius(TunBoxGeometry.cardRadius)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
@@ -1056,11 +1125,12 @@ struct AdLogsPage {
                     .fontColor(this.captureDomainHasAdText(group.domain) ? TunBoxColors.danger
                       : TunBoxTextColors.primaryFor(this.themeRevision))
                   if (!group.latest.interrupted) {
-                    Text(this.captureSelection.includes(group.domain) ? '已选'
+                    Text(this.captureSelection.includes(group.domain) ? (this.catalogMatches.includes(group.domain) ? '已选 · 规则库' : '已选')
                       : FeatureModules.protectsRule(group.domain, false) ? '业务保护'
-                        : this.captureDomainRank(group.domain) === 2 ? '广告特征'
-                          : this.captureDomainHasAdText(group.domain) ? '疑似广告'
-                            : this.captureDomainRank(group.domain) === 1 ? '待核实' : '其他连接')
+                        : this.catalogMatches.includes(group.domain) ? '规则库命中'
+                          : this.captureDomainRank(group.domain) === 2 ? '广告特征'
+                            : this.captureDomainHasAdText(group.domain) ? '疑似广告'
+                              : this.captureDomainRank(group.domain) === 1 ? '待核实' : '其他连接')
                       .fontSize(11).fontColor(this.captureSelection.includes(group.domain) ? TunBoxColors.primaryFor(this.themeRevision)
                         : this.captureDomainHasAdText(group.domain) ? TunBoxColors.danger : TunBoxTextColors.secondaryFor(this.themeRevision))
                   }
