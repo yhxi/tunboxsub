@@ -73,6 +73,9 @@ export class FeatureModuleSetting {
   sourceRuleKeys: string[] | null = null;
   enabled: boolean = false;
   fastDnsReject: boolean = false;
+  retestAd: number = 0;
+  retestStartup: number = 0;
+  retestAt: number = 0;
   domains: string[] = [];
   presetRules: FeatureModulePresetRule[] | null = null;
 }
@@ -702,6 +705,9 @@ export class AppSettings {
         module.origin = ['github', 'file', 'manual', 'capture'].includes(stored.origin) ? stored.origin : '';
         module.fastDnsReject = module.origin === 'capture' && stored.fastDnsReject === true;
         module.sourceUrl = typeof stored.sourceUrl === 'string' ? stored.sourceUrl.slice(0, 2048) : '';
+        module.retestAd = stored.retestAd === 1 || stored.retestAd === 2 ? stored.retestAd : 0;
+        module.retestStartup = stored.retestStartup === 1 || stored.retestStartup === 2 ? stored.retestStartup : 0;
+        module.retestAt = Number.isFinite(stored.retestAt) && stored.retestAt > 0 ? stored.retestAt : 0;
         if (Array.isArray(stored.sourceRuleKeys)) {
           module.sourceRuleKeys = stored.sourceRuleKeys.slice(0, FeatureModuleSetting.MAX_PRESET_RULES)
             .filter((key: string): boolean => typeof key === 'string' && key.length <= 260);

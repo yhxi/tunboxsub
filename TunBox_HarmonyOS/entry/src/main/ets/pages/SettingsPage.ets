@@ -560,6 +560,8 @@ export struct SettingsView {
                   .enabled(!this.updateBusy)
                   .onClick(() => this.checkForUpdate())
               }.width('100%')
+              Text('构建编号 ' + AppInfo.buildId).fontSize(12).width('100%')
+                .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).copyOption(CopyOptions.LocalDevice)
               if (this.updateStatus.length > 0) {
                 Text(this.updateStatus).fontSize(12)
                   .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')

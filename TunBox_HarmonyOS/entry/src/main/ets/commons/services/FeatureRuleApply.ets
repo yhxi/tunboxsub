@@ -12,6 +12,11 @@ export class FeatureRuleApplyResult {
 /** Shared by the module list, rule editor and ad log for the current app session. */
 export class FeatureRuleApply {
   private static revision: number = 0;
+  private static appliedConfig: number = -1;
+
+  static confirmed(config: number): boolean {
+    return FeatureRuleApply.appliedConfig === config;
+  }
 
   static async save(runtimeChanged: boolean, reason: string): Promise<FeatureRuleApplyResult> {
     const revision = runtimeChanged ? ++FeatureRuleApply.revision : FeatureRuleApply.revision;
@@ -34,6 +39,9 @@ export class FeatureRuleApply {
       }
       FeatureRuleApply.publish(revision, 'applying');
       result.pending = !await orchestrator.reloadRulesHot(reason);
+      if (!result.pending && revision === FeatureRuleApply.revision) {
+        FeatureRuleApply.appliedConfig = orchestrator.kernelConfigSeq();
+      }
       FeatureRuleApply.publish(revision, result.pending ? 'pending' : 'applied');
       result.message = result.pending ? '已保存，当前 VPN 应用未确认。' : '已应用到当前 VPN。';
     } catch (_error) {

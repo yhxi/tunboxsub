@@ -22,6 +22,8 @@ export class ModuleDraft {
   rules: FeatureModulePresetRule[] = [];
   domains: string[] = [];
   skipped: number = 0;
+  duplicates: number = 0;
+  unsupportedRules: number = 0;
   unsupported: string = '';
   author: string = '';
 }
@@ -75,6 +77,14 @@ export class FeatureModuleWorkspace {
     }
   }
 
+  static compatibility(draft: ModuleDraft): string {
+    const usable = draft.rules.filter((rule: FeatureModulePresetRule): boolean =>
+      !FeatureModules.protectsRule(rule.domain, rule.suffix)).length;
+    if (usable === 0) { return '没有可启用的域名规则'; }
+    const partial = draft.unsupported.length > 0 || draft.unsupportedRules > 0 || usable < draft.rules.length;
+    return (partial ? '部分兼容' : '域名规则兼容') + ' · 可用 ' + usable + ' 条';
+  }
+
   static github(text: string, allowPreviewOnly: boolean = false): ModuleDraft {
     const result = GitHubAdRuleImport.parse(text, []);
     const unsupported = result.plugin.describe();
@@ -92,6 +102,8 @@ export class FeatureModuleWorkspace {
     draft.details.sourceRuleKeys = result.additions.map((rule: FeatureModulePresetRule): string =>
       FeatureModuleWorkspace.key(rule));
     draft.rules = FeatureModules.setPresetsEnabled(result.additions, true);
+    draft.duplicates = result.duplicates;
+    draft.unsupportedRules = result.skipped;
     draft.skipped = result.skipped + result.duplicates;
     return draft;
   }
@@ -126,6 +138,8 @@ export class FeatureModuleWorkspace {
     if (draft.rules.length === 0 && draft.unsupported.length === 0) {
       throw new Error('没有找到可用域名。每行填写一个域名、*.域名或域名拦截规则。');
     }
+    draft.duplicates = result.duplicates;
+    draft.unsupportedRules = result.skipped;
     draft.skipped = result.skipped + result.duplicates;
     return draft;
   }

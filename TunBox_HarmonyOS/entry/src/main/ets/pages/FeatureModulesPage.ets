@@ -2,6 +2,8 @@ import { promptAction } from '@kit.ArkUI';
 import { TopNavBar } from '../components/TopNavBar';
 import { AppSettings, FeatureModulePresetRule, FeatureModuleSetting } from '../commons/models/AppSettings';
 import { FeatureModule, FeatureModules } from '../commons/services/FeatureModules';
+import { ActiveRuleInspector } from '../commons/services/ActiveRuleInspector';
+import { ConnState, ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { FeatureRuleApply } from '../commons/services/FeatureRuleApply';
 import { FeatureModuleWorkspace, ModuleDiagnosis, ModuleDomainMatch, ModuleImportParams, ModuleUpdate } from '../commons/services/FeatureModuleWorkspace';
 import { GitHubAdRuleImport } from '../commons/services/GitHubAdRuleImport';
@@ -25,7 +27,14 @@ struct FeatureModulesPage {
   @State private domainQuery: string = '';
   @State private domainPage: number = 0;
   @State private moduleSearch: string = '';
-  @State private enabledOnly: boolean = false;
+  @State private moduleFilter: number = 0;
+  @State private runtimeConnected: boolean = false;
+  @State private runtimeMode: string = '';
+  @State private liveDiagnosis: string = '';
+  private diagnosisRevision: number = 0;
+  @State private runtimeConfig: number = -1;
+  private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
+  private readonly connectionListener: () => void = (): void => { this.syncConnection(); };
   @State private enabledCount: number = 0;
   @State private ruleCount: number = 0;
   @State private sourceCount: number = 0;
@@ -44,6 +53,8 @@ struct FeatureModulesPage {
   private pendingRuntimeApply: boolean = false;
 
   onPageShow(): void {
+    this.orchestrator.addListener(this.connectionListener);
+    this.syncConnection();
     if (!this.busy) { this.load(); }
   }
 
@@ -57,7 +68,41 @@ struct FeatureModulesPage {
       .catch((): void => { this.notice = '无法打开拦截复测，请重试。'; });
   }
 
-  onPageHide(): void { this.cancelChecks = true; }
+  onPageHide(): void {
+    this.cancelChecks = true;
+    this.orchestrator.removeListener(this.connectionListener);
+    this.diagnosisRevision++;
+    this.liveDiagnosis = '';
+  }
+
+  private syncConnection(): void {
+    const connected = this.orchestrator.state === ConnState.CONNECTED;
+    const mode = connected ? this.orchestrator.currentProxyMode(this.currentMode) : this.currentMode;
+    const config = connected ? this.orchestrator.kernelConfigSeq() : -1;
+    if (connected === this.runtimeConnected && mode === this.runtimeMode && config === this.runtimeConfig) { return; }
+    this.runtimeConnected = connected;
+    this.runtimeMode = mode;
+    this.runtimeConfig = config;
+    this.liveDiagnosis = '';
+    this.diagnosisRevision++;
+  }
+
+  private moduleStatus(module: FeatureModule): string {
+    if (!this.moduleEnabled(module.id)) { return '已关闭'; }
+    if (this.runtimeMode === 'direct' || this.runtimeMode === 'global') { return '开关已开启 · 当前模式不生效'; }
+    if (FeatureModules.effectiveRules(module, this.modules[module.id]).length === 0) { return '开关已开启 · 无可用规则'; }
+    if (!this.runtimeConnected) { return '已开启 · 连接后生效'; }
+    if (this.applyStatus === 'applied' && FeatureRuleApply.confirmed(this.runtimeConfig)) { return '已应用到当前 VPN'; }
+    if (this.applyStatus === 'applying' || this.applyStatus === 'saving') { return '正在应用'; }
+    return this.applyStatus === 'pending' || this.applyStatus === 'unsaved' ? '已开启 · 应用未确认' : '已开启 · 可检测规则';
+  }
+
+  private matchesModuleFilter(module: FeatureModule): boolean {
+    if (this.moduleFilter === 1) { return this.moduleEnabled(module.id); }
+    if (this.moduleFilter === 2) { return this.modules[module.id]?.origin === 'capture'; }
+    if (this.moduleFilter === 3) { return this.sourceUrl(module.id).length > 0; }
+    return true;
+  }
 
   private openEditor(mode: string, moduleId: string = ''): void {
     const params = new ModuleImportParams();
@@ -74,7 +119,7 @@ struct FeatureModulesPage {
       const captured = AppStorage.get<string>('captured_feature_module_id') ?? '';
       if (captured.length > 0 && this.modules[captured] !== undefined) {
         AppStorage.setOrCreate('captured_feature_module_id', '');
-        this.enabledOnly = false;
+        this.moduleFilter = 0;
         this.moduleSearch = '';
         this.domainQuery = '';
         this.domainPage = 0;
@@ -89,6 +134,7 @@ struct FeatureModulesPage {
   private applySettings(settings: AppSettings): void {
     this.modules = settings.featureModules;
     this.currentMode = settings.proxyMode;
+    this.syncConnection();
     const emitted = new Set<string>();
     let enabled = 0;
     let remote = 0;
@@ -110,7 +156,7 @@ struct FeatureModulesPage {
   private visibleModules(): FeatureModule[] {
     const query = this.moduleSearch.trim().toLowerCase();
     const visible = FeatureModules.list(this.modules).filter((item: FeatureModule): boolean =>
-      (!this.enabledOnly || this.moduleEnabled(item.id)) && (query.length === 0
+      this.matchesModuleFilter(item) && (query.length === 0
         || (item.title + ' ' + (this.modules[item.id]?.description ?? '') + ' ' + this.sourceLabel(item)).toLowerCase().includes(query)));
     return visible.filter((item: FeatureModule): boolean => !item.generated)
       .concat(visible.filter((item: FeatureModule): boolean => item.generated)
@@ -141,21 +187,37 @@ struct FeatureModulesPage {
     return parts.join(' · ');
   }
 
+  private retestLabel(module: FeatureModule): string {
+    const state = this.modules[module.id];
+    if (!state || state.retestAt <= 0) { return ''; }
+    const ad = state.retestAd === 1 ? '广告已消失' : state.retestAd === 2 ? '广告仍出现' : '';
+    const startup = state.retestStartup === 1 ? '启动正常' : state.retestStartup === 2 ? '启动变慢' : '';
+    return ['最近复测 ' + new Date(state.retestAt).toLocaleDateString(), ad, startup]
+      .filter((item: string): boolean => item.length > 0).join(' · ');
+  }
+
   private selectModule(id: string): void {
     this.activeId = this.activeId === id ? '' : id;
     this.domainQuery = '';
     this.domainPage = 0;
   }
 
-  private async diagnose(): Promise<void> {
+  private async diagnose(probe: boolean = false): Promise<void> {
     if (!this.ready) { return; }
+    const revision = ++this.diagnosisRevision;
+    const input = this.domainInput.trim();
+    this.liveDiagnosis = probe ? '正在探测实际走向…' : '';
     try {
-      const input = this.domainInput;
       const settings = await SettingsService.load();
-      if (input !== this.domainInput) { return; }
+      if (revision !== this.diagnosisRevision) { return; }
       this.diagnosis = FeatureModuleWorkspace.diagnose(input, settings);
       this.diagnosisPage = 0;
-    } catch (_error) { this.notice = '无法读取当前模块规则。'; }
+      this.liveDiagnosis = probe ? '正在探测实际走向…' : '正在检查当前 VPN…';
+      const live = await ActiveRuleInspector.inspect(input, this.orchestrator);
+      if (revision === this.diagnosisRevision) { this.liveDiagnosis = live; }
+    } catch (_error) {
+      if (revision === this.diagnosisRevision) { this.liveDiagnosis = '无法读取当前 VPN 的规则，请重试。'; }
+    }
   }
 
   private async exportModule(module: FeatureModule): Promise<void> {
@@ -243,6 +305,7 @@ struct FeatureModulesPage {
 
   private async finishSave(): Promise<void> {
     const result = await FeatureRuleApply.save(this.pendingRuntimeApply, 'feature-modules');
+    this.syncConnection();
     if (!result.persisted) { throw new Error(result.message); }
     const settings = await SettingsService.load();
     this.applySettings(settings);
@@ -397,7 +460,7 @@ struct FeatureModulesPage {
           Text(module.title).fontSize(16).fontWeight(FontWeight.Bold).width('100%')
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
             .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-          Text(this.sourceLabel(module) + '  /  ' + (this.moduleEnabled(module.id) ? '已启用' : '已关闭'))
+          Text(this.sourceLabel(module) + ' · ' + this.moduleStatus(module))
             .fontSize(11).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Toggle({ type: ToggleType.Switch, isOn: this.moduleEnabled(module.id) })
@@ -408,6 +471,10 @@ struct FeatureModulesPage {
           .accessibilityText(module.title + '开关')
           .onChange((enabled: boolean): void => { this.save(module, enabled); })
       }.width('100%')
+      if (this.retestLabel(module).length > 0) {
+        Text(this.retestLabel(module)).fontSize(12).width('100%')
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      }
       if (this.description(module).length > 0) {
         Text(this.description(module)).width('100%').fontSize(13)
           .maxLines(this.activeId === module.id ? 10 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -515,7 +582,9 @@ struct FeatureModulesPage {
         }
       }
       if (module.generated) {
-        Button('删除模块').height(38).fontSize(12).fontColor(TunBoxColors.danger).enabled(this.ready && !this.busy && !this.pendingWrite)
+        Button('删除模块').height(44).width('100%').fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor(TunBoxColors.danger)
+          .backgroundColor(TunBoxColors.dangerLight).enabled(this.ready && !this.busy && !this.pendingWrite)
           .onClick((): void => { this.removeGenerated(module); })
       }
     }
@@ -539,7 +608,7 @@ struct FeatureModulesPage {
         Image($r('app.media.ic_shield')).width(17).height(17).fillColor(TunBoxColors.primaryFor(this.themeRevision))
         Text('规则概览').fontSize(15).fontWeight(FontWeight.Bold).layoutWeight(1)
           .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        Text(this.currentMode === 'direct' || this.currentMode === 'global' ? '当前模式不应用模块' : '规则模式')
+        Text(this.runtimeMode === 'direct' || this.runtimeMode === 'global' ? '当前模式不应用模块' : '规则模式')
           .fontSize(11).fontColor(TunBoxColors.primaryFor(this.themeRevision))
       }.width('100%')
       Row({ space: 8 }) {
@@ -586,13 +655,19 @@ struct FeatureModulesPage {
         .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       Row({ space: 8 }) {
         TextInput({ text: this.domainInput, placeholder: 'ads.example.com' }).height(42).layoutWeight(1).maxLength(254)
-          .accessibilityText('待检测域名').onChange((value: string): void => { this.domainInput = value; this.diagnosis = null; })
+          .accessibilityText('待检测域名').onChange((value: string): void => { this.domainInput = value; this.diagnosis = null; this.liveDiagnosis = ''; this.diagnosisRevision++; })
           .onSubmit((): void => { this.diagnose(); })
         Button('检测').height(42).enabled(this.domainInput.trim().length > 0)
           .onClick((): void => { this.diagnose(); })
       }.width('100%')
       if (this.diagnosis !== null) {
-        Text(this.diagnosis.summary).fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Button('探测实际走向').height(36).fontSize(12).enabled(this.runtimeConnected)
+          .onClick((): void => { this.diagnose(true); })
+        if (this.liveDiagnosis.length > 0) {
+          Text('当前 VPN · ' + this.liveDiagnosis).fontSize(13).width('100%')
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        }
+        Text('已保存配置 · ' + this.diagnosis.summary).fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
         ForEach(this.diagnosis.matches.slice(this.diagnosisPage * 8, this.diagnosisPage * 8 + 8),
           (match: ModuleDomainMatch) => {
             Row({ space: 6 }) {
@@ -705,17 +780,17 @@ struct FeatureModulesPage {
           Row({ space: 8 }) {
             Text('我的模块').fontSize(17).fontWeight(FontWeight.Bold).layoutWeight(1)
               .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-            Button(this.enabledOnly ? '仅已启用' : '显示全部', { type: ButtonType.Normal }).height(38).fontSize(12)
-              .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-              .onClick((): void => { this.enabledOnly = !this.enabledOnly; })
           }.width('100%')
+          Select([{ value: '全部模块' }, { value: '已启用' }, { value: '采集生成' }, { value: '在线导入' }])
+            .selected(this.moduleFilter).height(36).accessibilityText('按来源筛选模块')
+            .onSelect((index: number): void => { this.moduleFilter = index; })
           TextInput({ text: this.moduleSearch, placeholder: '搜索模块、简介或来源' }).height(42)
             .accessibilityText('搜索功能模块').onChange((text: string): void => { this.moduleSearch = text; })
           ForEach(this.visibleModules(), (module: FeatureModule) => {
             this.ModuleCard(module)
           }, (module: FeatureModule): string => module.id + '/' + module.title)
           if (this.visibleModules().length === 0) {
-            Text(this.enabledOnly ? '没有符合条件的已启用模块。' : '没有符合条件的模块。').fontSize(13).width('100%')
+            Text('没有符合条件的模块。').fontSize(13).width('100%')
               .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
         }.width('100%').constraintSize({ maxWidth: 760 }).padding({

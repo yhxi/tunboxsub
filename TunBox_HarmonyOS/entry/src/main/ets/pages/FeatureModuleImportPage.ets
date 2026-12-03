@@ -25,6 +25,9 @@ struct FeatureModuleImportPage {
   @State private version: string = '';
   @State private rules: FeatureModulePresetRule[] = [];
   @State private domains: string[] = [];
+  @State private compatibility: string = '';
+  @State private duplicates: number = 0;
+  @State private unsupportedRules: number = 0;
   @State private skipped: number = 0;
   @State private protectedCount: number = 0;
   @State private unsupported: string = '';
@@ -121,6 +124,9 @@ struct FeatureModuleImportPage {
     this.domains = [];
     this.query = '';
     this.excluded = [];
+    this.compatibility = '';
+    this.duplicates = 0;
+    this.unsupportedRules = 0;
     this.skipped = 0;
     this.protectedCount = 0;
     this.unsupported = '';
@@ -146,6 +152,10 @@ struct FeatureModuleImportPage {
     this.rules = draft.rules;
     this.domains = draft.domains;
     this.excluded = [];
+    this.compatibility = draft.details.origin === 'github' || draft.unsupported.length > 0
+      ? FeatureModuleWorkspace.compatibility(draft) : '';
+    this.duplicates = draft.duplicates;
+    this.unsupportedRules = draft.unsupportedRules;
     this.skipped = draft.skipped;
     this.unsupported = draft.unsupported;
     this.author = draft.author;
@@ -275,7 +285,7 @@ struct FeatureModuleImportPage {
         + (this.protectedCount > 0 ? ' · ' + this.protectedCount + ' 条播放保护' : ''))
         .fontSize(14).fontWeight(FontWeight.Medium).width('100%')
         .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-      if (this.skipped > 0) {
+      if (this.skipped > 0 && this.compatibility.length === 0) {
         Text(`跳过 ${this.skipped} 条重复或不支持的条目。`).fontSize(12).width('100%')
           .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       }
@@ -375,19 +385,26 @@ struct FeatureModuleImportPage {
             Text('每条规则会拦截所列域名。包含子域名的条目会标出范围，可取消勾选。')
               .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
-          if (this.rules.length > 0) { this.RulePreview() }
-          if (this.unsupported.length > 0) {
+          if (this.compatibility.length > 0) {
             Column({ space: 6 }) {
-              Text('导入预览').fontSize(15).fontWeight(FontWeight.Medium).width('100%')
+              Text(this.compatibility).fontSize(15).fontWeight(FontWeight.Medium).width('100%')
                 .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-              Text(this.author.length > 0 ? this.name + ' · ' + this.author : this.name)
-                .fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-              Text(this.rules.length > 0 ? '可导入上方域名规则。其余条目暂不支持。' : '此插件没有可启用的域名规则。')
-                .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-              Text(this.unsupported).fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              if (this.author.length > 0) {
+                Text(this.name + ' · ' + this.author).fontSize(12).width('100%')
+                  .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              }
+              if (this.unsupported.length > 0) {
+                Text('不会启用 · ' + this.unsupported).fontSize(12).width('100%')
+                  .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              }
+              if (this.duplicates > 0 || this.unsupportedRules > 0 || this.protectedCount > 0) {
+                Text(`重复 ${this.duplicates} 条 · 不兼容 ${this.unsupportedRules} 条 · 受保护 ${this.protectedCount} 条`)
+                  .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              }
             }.width('100%').padding(14).borderRadius(TunBoxGeometry.cardRadius)
               .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
           }
+          if (this.rules.length > 0) { this.RulePreview() }
           if (this.domains.length > 0) {
             Text(`另含 ${this.domains.length} 条自定义域名，随模块一起保存。`)
               .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))

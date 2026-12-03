@@ -8,6 +8,7 @@
 import { bundleManager } from '@kit.AbilityKit';
 
 export class AppInfo {
+  static readonly buildId: string = '7089D7F07CD0444B';
   private static cached: string = '';
 
   /** versionName（如 "4.0.34"）；取不到时返回 "0.0.0" */

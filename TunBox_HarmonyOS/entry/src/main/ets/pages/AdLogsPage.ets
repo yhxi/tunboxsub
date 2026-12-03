@@ -157,6 +157,8 @@ struct AdLogsPage {
   @State private targetName: string = '';
   @State private automaticModuleDomains: string[] = [];
   @State private retestId: string = '';
+  @State private observedAd: number = 0;
+  @State private observedStartup: number = 0;
   @State private retestResult: string = '';
   @State private retestHits: AdRetestHit[] = [];
   @State private retestChecking: boolean = false;
@@ -172,6 +174,7 @@ struct AdLogsPage {
   private readonly results: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
   private readonly retestRows: RouteLogRows<AdLogGroup> = new RouteLogRows<AdLogGroup>();
   private retestCaptureId: number = 0;
+  @State private completedRetestId: number = 0;
   private readonly addedRows: RouteLogRows<LogAdCollectionEntry> = new RouteLogRows<LogAdCollectionEntry>();
   private flushTimer: number = -1;
   private countdownTimer: number = -1;
@@ -267,6 +270,15 @@ struct AdLogsPage {
     if (this.catalogMatches.includes(domain) || FeatureModules.knownAdSignal(domain).length > 0) { return 2; }
     return this.captureDomainHasAdText(domain) || this.automaticModuleDomains.includes(domain)
       || FeatureModules.adSignal(domain).length > 0 ? 1 : 0;
+  }
+
+  private captureEvidence(domain: string): string {
+    if (this.catalogMatches.includes(domain)) { return '在线规则库命中'; }
+    const known = FeatureModules.knownAdSignal(domain);
+    if (known.length > 0) { return known; }
+    if (this.automaticModuleDomains.includes(domain)) { return '采集候选'; }
+    if (this.captureDomainHasAdText(domain)) { return '域名含 ad'; }
+    return '';
   }
 
   private captureDomainHasAdText(domain: string): boolean {
@@ -473,7 +485,7 @@ struct AdLogsPage {
         this.openingSample = rows;
         this.openingApp = scope;
         this.awaitingHomeSample = true;
-        this.adNotice = '本次未筛出合适域名。可以重新采集，或在更多操作里补采首页。';
+        this.adNotice = '本次未筛出合适域名。可直接补采首页对照。';
       } else {
         this.adNotice = all.size > 0 ? '开屏记录不完整，请重试。'
           : '未记录到带域名的连接。素材可能已缓存，也可能未经过 VPN。';
@@ -689,7 +701,7 @@ struct AdLogsPage {
     const captureId = this.capture.currentCaptureId();
     const ownerId = this.retestCaptureId;
     this.retestChecking = true;
-    this.retestResult = '正在核对拦截记录…';
+    this.retestResult = '正在核对规则命中…';
     this.retestHits = [];
     const observations = this.filteredRows(rows, true);
     this.retestDomainCount = observations.length;
@@ -748,7 +760,7 @@ struct AdLogsPage {
       }
       this.retestHits = Array.from(byRule.values()).sort((a: AdRetestHit, b: AdRetestHit): number =>
         (b.last - b.first) - (a.last - a.first) || b.count - a.count);
-      let linkResult = `VPN 日志观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。`;
+      let linkResult = `规则命中 · VPN 日志观察到 ${seen.size} 个覆盖域名，${hit.size} 个命中拦截，${passed.size} 个仍通过。`;
       if (seen.size === 0) {
         if (!streamOpened) { linkResult = '本次日志流未连接，无法判定规则命中。'; }
         else if (observations.length > 0) { linkResult = `VPN 日志记录 ${observations.length} 个域名，模块命中 0 个。`; }
@@ -760,6 +772,7 @@ struct AdLogsPage {
         linkResult += ` 另有 ${unresolved.size} 个域名出现拦截，来源未归到本模块。`;
       }
       if (incomplete) { linkResult += ' 采集记录不完整。'; }
+      this.completedRetestId = ownerId;
       this.retestResult = linkResult + (state.fastDnsReject ? ' 已开启 DNS 快速拒绝，连接日志无法确认 DNS 命中。' : '');
     } catch (_error) {
       if (captureId === this.capture.currentCaptureId() && ownerId === this.retestCaptureId) {
@@ -770,7 +783,37 @@ struct AdLogsPage {
     }
   }
 
+  private async saveRetestObservation(): Promise<void> {
+    if (this.adBusy || this.retestCaptureId === 0 || (!this.observedAd && !this.observedStartup)) { return; }
+    const moduleId = this.retestId;
+    const ad = this.observedAd;
+    const startup = this.observedStartup;
+    this.adBusy = true;
+    try {
+      let found = false;
+      await SettingsService.patchSettings((settings: AppSettings): boolean => {
+        const state = settings.featureModules[moduleId];
+        if (state === undefined) { return false; }
+        found = true;
+        state.retestAd = ad;
+        state.retestStartup = startup;
+        state.retestAt = Date.now();
+        return true;
+      });
+      if (!found) { this.adNotice = '模块已移除。'; return; }
+      await SettingsService.flushNow();
+      this.adNotice = '本次体验已保存到模块。';
+    } catch (_error) {
+      this.adNotice = '体验记录保存未确认，请重试。';
+    } finally {
+      this.adBusy = false;
+    }
+  }
+
   private resetRetestResult(): void {
+    this.completedRetestId = 0;
+    this.observedAd = 0;
+    this.observedStartup = 0;
     this.retestResult = '';
     this.retestHits = [];
     this.retestRules = '';
@@ -1195,9 +1238,6 @@ struct AdLogsPage {
       if (!this.recording && this.retestId.length === 0) {
         MenuItem({ content: '手动采集' }).onClick((): void => this.toggle(true, true))
         MenuItem({ content: '指定 APP 名称' }).onClick((): void => { this.showTargetName = !this.showTargetName; })
-        if (this.awaitingHomeSample) {
-          MenuItem({ content: '补采首页对照' }).onClick((): void => this.toggle(true, false, true))
-        }
       }
       if (this.recording || this.retestId.length === 0) {
         MenuItem({ content: this.recording ? '提前结束' : '开始 10 分钟采集' })
@@ -1289,6 +1329,10 @@ struct AdLogsPage {
                         : this.captureDomainHasAdText(group.domain) ? TunBoxColors.danger : TunBoxTextColors.secondaryFor(this.themeRevision))
                   }
                 }.width('100%').gesture(TapGesture({ count: 2 }).onAction((): void => this.toggleCapturedDomain(group.domain)))
+                if (this.captureEvidence(group.domain).length > 0) {
+                  Text(this.captureEvidence(group.domain)).fontSize(11).width('100%')
+                    .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                }
                 if (this.compactDetails && !group.latest.interrupted) {
                   Row({ space: 6 }) {
                     Text(this.timeLabel(group.latest.receivedAt) + ' · ' + group.summary())
@@ -1569,16 +1613,40 @@ struct AdLogsPage {
             TextInput({ text: this.targetName, placeholder: 'APP 名称（选填，如中国联通）' }).maxLength(33)
               .onChange((value: string): void => { this.targetName = value; })
           }
+          if (this.awaitingHomeSample && !this.recording && this.retestId.length === 0) {
+            Button('补采首页对照').height(40).width('100%').enabled(!this.adBusy)
+              .onClick((): void => { this.toggle(true, false, true); })
+          }
           if (this.retestId.length > 0) {
             Text(this.retestResult || '开始后重新打开目标 App，观察开屏广告。复测会统计当前模块覆盖域名的命中结果。')
               .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            if (!this.recording && this.retestResult.length > 0 && !this.retestChecking && this.retestCaptureId > 0
+              && this.completedRetestId === this.retestCaptureId) {
+              Column({ space: 6 }) {
+                Text('实际体验').fontSize(13).fontWeight(FontWeight.Medium).width('100%')
+                  .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                Row({ space: 8 }) {
+                  Select([{ value: '广告 · 未记录' }, { value: '广告已消失' }, { value: '广告仍出现' }])
+                    .selected(this.observedAd).layoutWeight(1).height(36).accessibilityText('记录开屏广告结果')
+                    .onSelect((index: number): void => { this.observedAd = index; })
+                  Select([{ value: '启动 · 未记录' }, { value: '启动正常' }, { value: '启动变慢' }])
+                    .selected(this.observedStartup).layoutWeight(1).height(36).accessibilityText('记录启动速度')
+                    .onSelect((index: number): void => { this.observedStartup = index; })
+                }.width('100%')
+                if (this.observedAd > 0 || this.observedStartup > 0) {
+                  Button('保存体验').height(34).fontSize(12).width('100%').enabled(!this.adBusy)
+                    .onClick((): void => { this.saveRetestObservation(); })
+                }
+              }.width('100%')
+            }
             if (!this.recording && this.retestResult.length > 0) {
               if (this.retestRules.length > 0) {
                 Text('复测规则 · ' + this.retestRules).fontSize(12).width('100%')
                   .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
               }
               Row({ space: 8 }) {
-                Button('停用模块').height(40).layoutWeight(1).enabled(!this.adBusy && !this.retestChecking)
+                Button(this.observedStartup === 2 ? '撤回本次拦截' : '停用模块').height(40).layoutWeight(1)
+                  .enabled(!this.adBusy && !this.retestChecking)
                   .onClick((): void => { this.setRetestModuleEnabled(this.retestId, false); })
                 Button('返回模块').height(40).layoutWeight(1).enabled(!this.adBusy)
                   .onClick((): void => this.returnToRetestModule())
