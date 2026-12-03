@@ -1365,14 +1365,19 @@ export struct NodeSelectionView {
   }
 
   /** Explicit test of the visible flat list, including inactive subscriptions. */
-  private async testAll(): Promise<void> {
+  private async testAll(scope: string = 'all'): Promise<void> {
     if (this.batchTesting || BackgroundLatencyService.isRunning()) {
       promptAction.showToast({ message: '测速进行中' });
       return;
     }
-    const list = this.targetNodes();
+    const candidates = this.targetNodes();
+    const list = scope === 'pinned' ? candidates.filter((node: ProxyNode): boolean => this.isPinned(node))
+      : scope === 'timeout' ? candidates.filter((node: ProxyNode): boolean =>
+        LatencyStoreBridge.recordFor(node.name, this.latencyContext(node))?.state === LatencyState.TIMEOUT)
+      : candidates;
     if (list.length === 0) {
-      promptAction.showToast({ message: '暂无可测速的节点' });
+      promptAction.showToast({ message: scope === 'pinned' ? '当前范围没有置顶节点'
+        : scope === 'timeout' ? '当前范围没有测速超时的节点' : '暂无可测速的节点' });
       return;
     }
     const progress = await this.runLatency(list, true, true);
@@ -1721,6 +1726,14 @@ export struct NodeSelectionView {
           .backgroundColor(this.smartSelected ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
           .enabled(!this.smartSelecting).onClick(() => this.selectSmart())
         }
+        if (!this.selectMode) {
+          Row({ space: 8 }) {
+            Button('只测置顶').fontSize(12).height(34).enabled(!this.batchTesting)
+              .onClick((): void => { this.testAll('pinned'); })
+            Button('重测超时').fontSize(12).height(34).enabled(!this.batchTesting)
+              .onClick((): void => { this.testAll('timeout'); })
+          }.width('100%').padding({ left: 16, right: 16, bottom: 6 })
+        }
         TextInput({ placeholder: '搜索节点名…', text: this.searchText })
           .onChange((value: string) => { this.searchText = value; })
           .height(42).fontSize(13)
@@ -1854,7 +1867,13 @@ export struct NodeSelectionView {
     const record = LatencyStoreBridge.recordFor(node.name, this.latencyContext(node));
     if (record === null || record.state === LatencyState.UNTESTED) { return '未测'; }
     if (record.state === LatencyState.TESTING) { return '测速中'; }
-    return LatencyStyle.recordText(record, nowMs);
+    const text = LatencyStyle.recordText(record, nowMs);
+    if (record === null || record.atMs <= 0
+      || (record.state !== LatencyState.MEASURED && record.state !== LatencyState.TIMEOUT)) { return text; }
+    const minutes = Math.max(0, Math.floor((nowMs - record.atMs) / 60000));
+    const age = minutes < 1 ? '刚刚' : minutes < 60 ? minutes + ' 分钟前'
+      : minutes < 1440 ? Math.floor(minutes / 60) + ' 小时前' : Math.floor(minutes / 1440) + ' 天前';
+    return text + ' · ' + age;
   }
 
   private isDefaultNode(node: ProxyNode): boolean {

@@ -30,7 +30,7 @@ import { LauncherIconPicker } from '../components/LauncherIconPicker';
 import { AppInfo } from '../commons/utils/AppInfo';
 import { SettingsService } from '../commons/services/SettingsService';
 import { AppSettings, AutoSelectModes } from '../commons/models/AppSettings';
-import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionOrchestrator, ConnState } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { GeoAssetStatus } from '../commons/services/ConnectionOrchestrator';
 import { LocalSubConverter } from '../commons/services/LocalSubConverter';
@@ -156,6 +156,7 @@ export struct SettingsView {
     this.autoSelectMode = AutoSelectModes.normalize(this.settings.autoSelectMode);
     this.ipv6Enabled = this.settings.ipv6Enabled;
     this.dnsOverrideEnabled = this.settings.dnsOverrideEnabled !== false;
+    this.updateNetworkDraft();
     this.assetSource = this.settings.assetSource;
     this.refreshGeoStatuses();
     try {
@@ -277,51 +278,55 @@ export struct SettingsView {
    * 复用 `tunboxsub://import` 的同一条通道（`import_request_url` + `import_request_seq` + @Watch），
    * 不另写一套导入逻辑：格式判定、去重、明文 http 闸门、失败提示仍由订阅页那一条链路负责。
    */
-  /**
-   * IPv6 双栈开关。
-   *
-   * 这个开关同时改两处，且两处必须一起改（否则 v6 会黑洞或被绕过）：
-   *   ① 生成的 YAML：`ipv6:` / `dns.ipv6:`（enhanced-mode 为 redir-host，AAAA 走真实上游）；
-   *   ② TUN：扩展进程读**同一份 YAML 的 ipv6 行**决定是否装 v6 地址与 ::/0。
-   * 也就是说这里只负责把值写进设置，其余联动都是「一份配置、两处读同一真源」。
-   *
-   * DNS 不在这里：DNS 覆写由下方 setDnsOverrideEnabled 单独控制
-   * （生成器写 `dns.enable` / `dns-hijack`，扩展读同一份 YAML 决定是否下发 dnsAddresses）。
-   */
-  private setIpv6Enabled(v: boolean): void {
-    this.ipv6Enabled = v;
-    this.settings.ipv6Enabled = v;
-    // 字段级写：只改这一个字段（整单覆盖会把别的写者刚写的值盖回旧值）
-    SettingsService.patchSettings((s: AppSettings): void => {
-      s.ipv6Enabled = v;
-    }).then((): void => {
-      this.applyNetworkSwitch();
-    }).catch((): void => {
-      promptAction.showToast({ message: $r('app.string.settings_save_failed_toast') });
-    });
+  @State private networkApplying: boolean = false;
+  @State private networkPending: number = 0;
+  @State private networkApplyResult: string = '';
+  private networkRetry: boolean = false;
+
+  private updateNetworkDraft(): void {
+    this.networkPending = Number(this.ipv6Enabled !== this.settings.ipv6Enabled)
+      + Number(this.dnsOverrideEnabled !== (this.settings.dnsOverrideEnabled !== false));
   }
 
-  /**
-   * DNS 覆写开关（默认开）。开启时使用应用生成的 DNS；关闭时优先保留订阅 DNS
-   * 上游、策略与 fake-ip 设置，不强制关闭内核 DNS。
-   *
-   * 联动同样只有「一份真源」：写进设置 → 生成器按开关决定 DNS 配置来源，扩展读
-   * **同一份 YAML** 的 dns.enable 决定是否下发 dnsAddresses。
-   * 三处不可能各说各话（这正是 2026-10-21 之前那版开关最致命的坑：扩展自己存了一个
-   * 默认 true 的状态位，YAML 读失败时设备 DNS 被指向没接管的内核 ⇒ 整机解析黑洞）。
-   *
-   * 关闭时 DNS 层 REJECT 预匹配也一并退场，站点拦截仍由路由层规则兜底。
-   */
-  private setDnsOverrideEnabled(v: boolean): void {
-    this.dnsOverrideEnabled = v;
-    this.settings.dnsOverrideEnabled = v;
-    SettingsService.patchSettings((s: AppSettings): void => {
-      s.dnsOverrideEnabled = v;
-    }).then((): void => {
-      this.applyNetworkSwitch();
-    }).catch((): void => {
-      promptAction.showToast({ message: $r('app.string.settings_save_failed_toast') });
-    });
+  private async applyNetworkSettings(): Promise<void> {
+    if (this.networkApplying || (this.networkPending === 0 && !this.networkRetry)) { return; }
+    this.networkApplying = true;
+    this.networkApplyResult = '';
+    const ipv6 = this.ipv6Enabled;
+    const dns = this.dnsOverrideEnabled;
+    try {
+      const connected = (await this.orchestrator.authorityState()).connected
+        || this.orchestrator.state === ConnState.CONNECTING || this.orchestrator.state === ConnState.RECONNECTING
+        || this.orchestrator.state === ConnState.RECOVERING;
+      const latest = await SettingsService.load();
+      const changeIpv6 = ipv6 !== this.settings.ipv6Enabled;
+      const changeDns = dns !== (this.settings.dnsOverrideEnabled !== false);
+      const nextIpv6 = changeIpv6 ? ipv6 : latest.ipv6Enabled;
+      const nextDns = changeDns ? dns : latest.dnsOverrideEnabled !== false;
+      await SettingsService.patchSettings((settings: AppSettings): void => {
+        if (changeIpv6) { settings.ipv6Enabled = nextIpv6; }
+        if (changeDns) { settings.dnsOverrideEnabled = nextDns; }
+      });
+      await SettingsService.flushNow();
+      this.settings.ipv6Enabled = nextIpv6;
+      this.settings.dnsOverrideEnabled = nextDns;
+      this.ipv6Enabled = nextIpv6;
+      this.dnsOverrideEnabled = nextDns;
+      this.updateNetworkDraft();
+      this.networkRetry = connected;
+      await this.applyNetworkConnection(connected);
+    } catch (_error) {
+      this.networkApplyResult = this.networkRetry ? '设置已保存，连接尚未恢复' : '保存失败，请重试';
+    } finally {
+      this.networkApplying = false;
+    }
+  }
+
+  private async applyNetworkConnection(connected: boolean): Promise<void> {
+    const restarted = connected && await this.orchestrator.restartIfConnected('network-settings');
+    this.networkRetry = connected && !restarted;
+    this.networkApplyResult = restarted ? '已应用，VPN 已恢复'
+      : connected ? '设置已保存，连接尚未恢复' : '已保存，下次连接时生效';
   }
 
   private setFloatingQuickLaunchEnabled(v: boolean): void {    this.floatingQuickLaunchEnabled = v;
@@ -361,23 +366,6 @@ export struct SettingsView {
     });
   }
 
-  /**
-   * 两个开关都改变「TUN + 内核配置」，热更新改不了 —— 已连接时必须重建隧道。
-   * restartIfConnected 内部会重新 `SettingsService.load()`，所以拿到的一定是刚落盘的新值；
-   * 未连接时它直接返回 false，下次手动连接自然带上新配置。
-   */
-  private applyNetworkSwitch(): void {
-    this.orchestrator.restartIfConnected('network-settings').then((restarted: boolean): void => {
-      promptAction.showToast({
-        message: restarted
-          ? '已保存，隧道正在按新配置重连'
-          : $r('app.string.settings_saved_toast')
-      });
-    }).catch((): void => {
-      promptAction.showToast({ message: $r('app.string.settings_saved_toast') });
-    });
-  }
-
   // ── 数据与规则（geo 资产管理） ────────────────────────────────────
 
   private refreshGeoStatuses(): void {
@@ -409,9 +397,9 @@ export struct SettingsView {
     return `就绪 · ${formatGeoSize(asset.sizeBytes)} · ${age}`;
   }
 
- 
 
- 
+
+
 
   private async updateAsset(id: string): Promise<void> {
     if (this.geoUpdatingId.length > 0) {
@@ -526,9 +514,10 @@ export struct SettingsView {
                   .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.ipv6Enabled })
                   .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
-                  .onChange((v: boolean): void => this.setIpv6Enabled(v))
+                  .enabled(!this.networkApplying)
+                  .onChange((v: boolean): void => { this.ipv6Enabled = v; this.updateNetworkDraft(); })
               }.width('100%').alignItems(VerticalAlign.Center)
-              Text('IPv6 也走代理；关闭则纯 IPv4。改动会自动重连。')
+              Text('IPv6 也走代理；关闭则纯 IPv4。')
                 .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
 
               Divider().color(TunBoxColors.cardBorder(this.themeRevision))
@@ -538,10 +527,20 @@ export struct SettingsView {
                   .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.dnsOverrideEnabled })
                   .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
-                  .onChange((v: boolean): void => this.setDnsOverrideEnabled(v))
+                  .enabled(!this.networkApplying)
+                  .onChange((v: boolean): void => { this.dnsOverrideEnabled = v; this.updateNetworkDraft(); })
               }.width('100%').alignItems(VerticalAlign.Center)
-              Text('开启后使用 TunboxSub 配置的加密上游（DoT）；关闭后优先保留订阅 DNS。改动会自动重连。')
+              Text('开启后使用 TunboxSub 配置的加密上游（DoT）；关闭后优先保留订阅 DNS。')
                 .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+              if (this.networkPending > 0 || this.networkApplyResult.length > 0) {
+                Text(this.networkPending > 0 ? this.networkPending + ' 项网络设置待应用' : this.networkApplyResult)
+                  .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              }
+              if (this.networkPending > 0 || this.networkRetry || this.networkApplying) {
+                Button(this.networkApplying ? '正在应用…' : this.networkPending > 0 ? '应用网络设置' : '重试连接')
+                  .height(36).fontSize(13).enabled(!this.networkApplying)
+                  .onClick((): void => { this.applyNetworkSettings(); })
+              }
             }
             .width('100%').padding(TunBoxGeometry.cardPadding)
             .borderRadius(TunBoxGeometry.cardRadius)

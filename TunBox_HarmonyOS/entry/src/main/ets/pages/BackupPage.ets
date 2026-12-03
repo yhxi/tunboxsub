@@ -261,7 +261,7 @@ struct BackupPage {
       this.importPendingText = '';
       return;
     }
-    this.openImportPasswordDialog(text, `密码错误，还可尝试 ${2 - this.importAttempt} 次。`);
+    this.openImportPasswordDialog(text, `密码错误，还可尝试 ${3 - this.importAttempt} 次。`);
   }
 
   private openImportPasswordDialog(text: string, hint: string): void {
@@ -281,23 +281,26 @@ struct BackupPage {
     } finally { this.importing = false; }
   }
 
-  private async confirmImport(text: string): Promise<void> {
+  private async confirmImport(text: string, allowMerge: boolean = true): Promise<void> {
     let message: string;
     try { message = BackupRestoreService.previewImport(text); }
     catch (error) {
       promptAction.showToast({ message: (error as Error).message || '备份格式不正确。' });
       return;
     }
+    const merge = allowMerge && message.startsWith('只添加');
+    const buttons: promptAction.Button[] = [{ text: '取消', color: $r('app.color.ui_text_secondary') },
+      { text: '覆盖恢复', color: $r('app.color.ui_text_blue') }];
+    if (merge) { buttons.push({ text: '只添加缺少的', color: $r('app.color.ui_text_blue') }); }
     const response = await promptAction.showDialog({
       title: '确认恢复备份',
       message,
-      buttons: [{ text: '取消', color: $r('app.color.ui_text_secondary') },
-        { text: '覆盖并恢复', color: $r('app.color.ui_text_blue') }]
+      buttons
     });
-    if (response.index === 1) {
+    if (response.index === 1 || (merge && response.index === 2)) {
       try {
         const context = getContext(this) as Context;
-        this.applyImportOutcome(await BackupRestoreService.importJsonText(text, context));
+        this.applyImportOutcome(await BackupRestoreService.importJsonText(text, context, response.index === 2));
         this.hasRecovery = BackupRestoreService.hasRecoverySnapshot(context);
       } finally { this.importPendingText = ''; }
     }
@@ -307,7 +310,7 @@ struct BackupPage {
     if (this.importing) { return; }
     this.importing = true;
     try {
-      await this.confirmImport(await BackupRestoreService.recoverySnapshot(getContext(this) as Context));
+      await this.confirmImport(await BackupRestoreService.recoverySnapshot(getContext(this) as Context), false);
     } catch (_error) {
       promptAction.showToast({ message: '无法读取恢复前快照' });
     } finally { this.importing = false; }

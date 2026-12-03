@@ -72,6 +72,17 @@ struct ConnectionsPage {
     if (this.isCurrentPage(generation)) { this.startPoll(); }
   }
 
+  @State private paused: boolean = false;
+  @State private newestFirst: boolean = false;
+  private refreshRevision: number = 0;
+
+  private togglePause(): void {
+    this.paused = !this.paused;
+    this.refreshRevision++;
+    this.refreshing = false;
+    if (!this.paused) { this.refreshOnce(); }
+  }
+
   private startPoll(): void {
     if (this.pollTimer >= 0) {
       return;
@@ -100,32 +111,31 @@ struct ConnectionsPage {
   }
 
   private async refreshOnce(generation: number = this.pageGeneration): Promise<void> {
-    if (!this.isCurrentPage(generation) || this.refreshing) {
+    if (!this.isCurrentPage(generation) || this.refreshing || this.paused) {
       return;
     }
+    const revision = ++this.refreshRevision;
     this.refreshing = true;
     try {
       const list = await this.orchestrator.api.listConnections(this.knownNames);
-      if (!this.isCurrentPage(generation)) { return; }
+      if (!this.isCurrentPage(generation) || revision !== this.refreshRevision) { return; }
       if (list === null) {
         this.reachable = false;
       } else {
         this.reachable = true;
-        // 按下行+上行降序：活跃连接永远在最上面（对齐主流客户端）
-        list.sort((a: ConnectionEntry, b: ConnectionEntry): number =>
-          (b.download + b.upload) - (a.download + a.upload));
         this.entries = list;
         this.refreshVisibleRows();
       }
     } catch (e) {
-      if (this.isCurrentPage(generation)) { this.reachable = false; }
+      if (this.isCurrentPage(generation) && revision === this.refreshRevision) { this.reachable = false; }
       AppLogger.warn(TAG, `refresh failed: ${AppLogger.errText(e)}`);
     } finally {
-      if (this.isCurrentPage(generation)) { this.refreshing = false; }
+      if (this.isCurrentPage(generation) && revision === this.refreshRevision) { this.refreshing = false; }
     }
   }
 
   private async closeEntry(entry: ConnectionEntry): Promise<void> {
+    if (this.paused) { return; }
     const ok = await this.orchestrator.api.closeConnection(entry.id);
     promptAction.showToast({
       message: ok ? '已关闭该连接' : '关闭失败，请重试'
@@ -134,7 +144,7 @@ struct ConnectionsPage {
   }
 
   private async closeAll(): Promise<void> {
-    if (!this.reachable || this.closingAll || this.entries.length === 0) { return; }
+    if (this.paused || !this.reachable || this.closingAll || this.entries.length === 0) { return; }
     const generation = this.pageGeneration;
     this.closingAll = true;
     try {
@@ -157,7 +167,9 @@ struct ConnectionsPage {
     const query = this.query.trim().toLowerCase();
     const visible = query.length === 0 ? this.entries : this.entries.filter((entry: ConnectionEntry): boolean =>
       `${this.titleOf(entry)} ${entry.rule} ${this.chainOf(entry)}`.toLowerCase().includes(query));
-    this.visibleRows.replace(visible);
+    const sorted = visible.slice().sort((a: ConnectionEntry, b: ConnectionEntry): number =>
+      this.newestFirst ? b.startMs - a.startMs : (b.download + b.upload) - (a.download + a.upload));
+    this.visibleRows.replace(sorted);
     this.matchCount = visible.length;
   }
 
@@ -221,16 +233,16 @@ struct ConnectionsPage {
             Text('关闭全部')
               .fontSize(13)
               .fontWeight(FontWeight.Bold)
-              .fontColor(this.reachable && !this.closingAll && this.entries.length > 0
+              .fontColor(!this.paused && this.reachable && !this.closingAll && this.entries.length > 0
                 ? Ui.error : Ui.textTertiaryFor(this.themeRevision))
               .onClick(() => {
                 if (this.entries.length > 0) {
                   this.closeAll();
                 }
               })
-            Text(this.refreshing ? '刷新中' : '刷新')
+            Text(this.paused ? '继续刷新' : '暂停刷新')
               .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Ui.primaryFor(this.themeRevision))
-              .onClick(() => this.refreshOnce())
+              .onClick(() => this.togglePause())
           }
         }
 
@@ -239,6 +251,14 @@ struct ConnectionsPage {
             .margin({ left: 18, right: 18 })
             .onChange((query: string): void => { this.query = query; this.refreshVisibleRows(); })
         }
+        Row({ space: 12 }) {
+          Button(this.newestFirst ? '排序 · 最新建立' : '排序 · 流量最大')
+            .fontSize(12).height(34)
+            .onClick((): void => { this.newestFirst = !this.newestFirst; this.refreshVisibleRows(); })
+          if (this.paused) {
+            Text('已暂停 · 显示快照').fontSize(12).fontColor(Ui.textSecondaryFor(this.themeRevision))
+          }
+        }.width('100%').padding({ left: 18, right: 18, top: 6, bottom: 6 })
         Text(this.reachable ? `活动连接 ${this.matchCount}/${this.entries.length} 条` : '上次列表已过期')
           .fontSize(12).fontColor(Ui.textTertiaryFor(this.themeRevision)).width('100%').padding({ left: 18, right: 18 })
 
@@ -298,7 +318,7 @@ struct ConnectionsPage {
                       Text(this.formatAge(entry.startMs))
                         .fontSize(10).fontColor(Ui.textTertiaryFor(this.themeRevision)).fontFamily('monospace')
                     }
-                    Text('断开')
+                    Text('断开').enabled(!this.paused)
                       .fontSize(11).fontWeight(FontWeight.Bold).fontColor(Ui.error)
                       .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                       .borderRadius(10).backgroundColor(Ui.statusTint)

@@ -7,6 +7,7 @@
  */
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { coreBridge } from '../../core/CoreBridge';
 import { AppLogger } from '../utils/AppLogger';
 import { LatencyPolicy } from './LatencyState';
 import {
@@ -19,8 +20,10 @@ import { LatencyDnsVerdict } from '../latency/LatencyDnsVerdict';
 // 失败分类表与结果类型住在**零 import** 的 LatencyKinds.ets（单一真源；
 // services 侧只值依赖零 import 模块 ⇒ Node 行为闸门的扁平暂存沙箱能跑）。
 import { LatencyProbeKind, LatencyProbeResult } from '../latency/LatencyKinds';
+import { privateFs } from './PrivateFileStore';
 
 const TAG = 'ClashApiService';
+const MAX_RELOAD_CONFIG_BYTES: number = 8 * 1024 * 1024;
 /** 钉选收敛窗口：内核冷启动时 GET /proxies 的表可能还没把 provider 节点/组列全，
  *  首个 PUT 可能 400 —— 在窗口内重试到表收敛，而不是把瞬态当永久失败。 */
 const SELECT_CONVERGE_TIMEOUT_MS: number = 3000;
@@ -1190,7 +1193,7 @@ export class ClashApiService {
     }
   }
 
-  /** PUT 加载配置文件；PATCH 修改运行参数。两者在 Mihomo 中不是同一条路由。 */
+  /** PUT 加载整份配置；PATCH 修改运行参数。 */
   private async putConfigs(payload: Record<string, string>, op: string,
     patch: boolean = false): Promise<boolean> {
     const req = http.createHttp();
@@ -1222,15 +1225,56 @@ export class ClashApiService {
     return this.putConfigs(payload, 'setMode', true);
   }
 
-  /**
-   * 热重载整份配置文件（规则/DNS/代理组等）：PUT /configs {"path": ...} ?force=true。
-   * 内核在同一进程内重建 DNS/Router/Rules 并保持 TUN 与连接，无需 UI 侧重建 VPN。
-   * 失败不代表应重建 VPN；调用方保留当前会话并报告未应用或未确认。
-   */
+  /** 整份配置热重载也会更新 TUN。沿用 VPN 扩展启动时注入的参数，只随本次请求发送。 */
   async reloadFromPath(configPath: string): Promise<boolean> {
-    const payload: Record<string, string> = {};
-    payload['path'] = configPath;
-    return this.putConfigs(payload, 'reloadFromPath');
+    const revision = this.endpointRevision;
+    const request = http.createHttp();
+    try {
+      const staged = await privateFs.readCappedAsync(configPath, MAX_RELOAD_CONFIG_BYTES);
+      if (!staged.ok || staged.truncated || staged.text.length === 0) { return false; }
+      const config = await coreBridge.decodeYaml(staged.text);
+      const tun = config['tun'] as Record<string, Object>;
+      if (revision !== this.endpointRevision || tun === null || typeof tun !== 'object' || Array.isArray(tun)) {
+        return false;
+      }
+      const response = await request.request(`${this.baseUrl()}/configs`, {
+        method: http.RequestMethod.GET,
+        header: this.authHeader(),
+        connectTimeout: 2000,
+        readTimeout: 2000,
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false
+      });
+      if (revision !== this.endpointRevision || response.responseCode !== 200 || typeof response.result !== 'string') {
+        return false;
+      }
+      const active = JSON.parse(response.result) as Record<string, Object>;
+      const activeTun = active['tun'] as Record<string, Object>;
+      const fd = activeTun?.['file-descriptor'];
+      const mtu = activeTun?.['mtu'];
+      const hijack = activeTun?.['dns-hijack'];
+      if (activeTun?.['enable'] !== true || typeof fd !== 'number' || !Number.isInteger(fd) || fd <= 0
+        || typeof mtu !== 'number' || !Number.isInteger(mtu) || mtu <= 0
+        || !Array.isArray(hijack) || hijack.length === 0) {
+        AppLogger.warn(TAG, 'reload skipped: active platform TUN unavailable');
+        return false;
+      }
+      tun['enable'] = true;
+      tun['file-descriptor'] = fd;
+      tun['mtu'] = mtu;
+      tun['dns-hijack'] = hijack;
+      tun['auto-route'] = false;
+      tun['auto-detect-interface'] = false;
+      const payload: Record<string, string> = {};
+      payload['payload'] = JSON.stringify(config);
+      const applied = await this.putConfigs(payload, 'reloadFromPath');
+      return applied && revision === this.endpointRevision;
+    } catch (_error) {
+      AppLogger.warn(TAG, 'reload skipped: cannot prepare configuration with active TUN');
+      return false;
+    } finally {
+      request.destroy();
+    }
   }
 
   /**

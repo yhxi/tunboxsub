@@ -1,3 +1,4 @@
+import { ProfileNodeChanges } from '../commons/services/ProfileNodeChanges';
 import { promptAction, router } from '@kit.ArkUI';
 import { coreBridge } from '../core/CoreBridge';
 import { TopNavBar } from '../components/TopNavBar';
@@ -46,21 +47,6 @@ struct ProfileHistoryPage {
     this.load();
   }
 
-  private signatures(config: Record<string, Object>): Map<string, string> {
-    const values = new Map<string, string>();
-    const proxies = config['proxies'];
-    if (!Array.isArray(proxies)) { return values; }
-    for (const value of proxies as Object[]) {
-      if (value === null || typeof value !== 'object') { continue; }
-      const proxy = value as Record<string, Object>;
-      const name = proxy['name'];
-      if (typeof name !== 'string' || name.length === 0) { continue; }
-      const fields = Object.keys(proxy).sort().filter((key: string): boolean => key !== 'name');
-      values.set(name, JSON.stringify(fields.map((key: string): Object => [key, proxy[key]])));
-    }
-    return values;
-  }
-
   private async load(): Promise<void> {
     this.ready = false;
     this.warning = '';
@@ -82,8 +68,8 @@ struct ProfileHistoryPage {
         || ProfileRepository.fingerprint(ProfileRepository.previous(id)) !== this.previousRevision) {
         throw new Error('订阅已更新，重新打开本页可查看最新差异。');
       }
-      const before = this.signatures(versions[0].config);
-      const after = this.signatures(versions[1].config);
+      const before = ProfileNodeChanges.signatures(versions[0].config);
+      const after = ProfileNodeChanges.signatures(versions[1].config);
       const removed = Array.from(before.keys()).filter((name: string): boolean => !after.has(name));
       const added = Array.from(after.keys()).filter((name: string): boolean => !before.has(name));
       const addedBySignature = new Map<string, string[]>();
@@ -99,6 +85,10 @@ struct ProfileHistoryPage {
         removedCounts.set(key, (removedCounts.get(key) ?? 0) + 1);
       }
       const renamed = new Set<string>();
+      const oldNodes = ProfileNodeChanges.nodes(versions[0].config);
+      const newNodes = ProfileNodeChanges.nodes(versions[1].config);
+      const changed = Array.from(before.keys()).filter((name: string): boolean =>
+        after.has(name) && before.get(name) !== after.get(name));
       const rows: HistoryRow[] = [];
       for (const name of removed) {
         const key = before.get(name) ?? '';
@@ -113,6 +103,9 @@ struct ProfileHistoryPage {
       for (const name of added) {
         if (!renamed.has(name)) { rows.push(new HistoryRow('新增', name)); }
       }
+      for (const name of changed) {
+        rows.push(new HistoryRow(ProfileNodeChanges.describe(oldNodes.get(name), newNodes.get(name)), name));
+      }
       const orchestrator = ConnectionOrchestrator.instance();
       const settings = await SettingsService.load();
       const dependencies = ProxyChainPreset.read(settings.proxyChainPresets);
@@ -125,9 +118,12 @@ struct ProfileHistoryPage {
       if (orchestrator.appliedProfile() === id && removed.includes(orchestrator.currentNodeName())) {
         this.warning += ' 当前线路使用的旧节点已从订阅移除。';
       }
+      if (orchestrator.appliedProfile() === id && changed.includes(orchestrator.currentNodeName())) {
+        this.warning += ' 当前线路节点参数已变化。';
+      }
       this.summary = rows.length === 0 ? '配置内容已变化，静态节点名称保持一致。'
         : '新增 ' + (added.length - renamed.size) + ' · 移除 ' + (removed.length - renamed.size)
-          + ' · 改名 ' + renamed.size;
+          + ' · 改名 ' + renamed.size + ' · 参数变化 ' + changed.length;
       this.rows.replace(rows);
       this.count = rows.length;
       this.ready = true;

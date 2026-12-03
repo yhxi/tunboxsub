@@ -1,3 +1,4 @@
+import { ProfileNodeChanges } from '../commons/services/ProfileNodeChanges';
 import { RouteSwitch } from '../commons/services/RouteSwitch';
 /**
  * 主页订阅区块（对齐 ClashPlus 1.2.7 主页 profiles 卡片 + 全屏节点面板）
@@ -541,6 +542,7 @@ export struct SubscriptionSection {
   @State private coreRevision: number = 0;
   @State private latencyRevision: number = 0;
   @State private refreshingIds: string[] = [];
+  @State private refreshImpact: Record<string, string> = {};
   @State private refreshIssues: Record<string, string> = {};
   @State private refreshDetails: Record<string, string> = {};
   @State private refreshingAll: boolean = false;
@@ -936,7 +938,7 @@ export struct SubscriptionSection {
     return this.subById(this.panelSubId);
   }
 
- 
+
 
   private catalogFor(subId: string): CoreCatalogModel | null {
     if (ConnectionOrchestrator.instance().appliedProfile() === subId
@@ -1580,6 +1582,30 @@ export struct SubscriptionSection {
     return !ok ? 'failed' : warning ? 'warning' : 'success';
   }
 
+  private setRefreshImpact(id: string, message: string): void {
+    const next: Record<string, string> = {};
+    for (const key of Object.keys(this.refreshImpact)) { next[key] = this.refreshImpact[key]; }
+    next[id] = message;
+    this.refreshImpact = next;
+  }
+
+  private async showRefreshImpact(id: string, revision: string, node: string): Promise<void> {
+    try {
+      this.setRefreshImpact(id, '');
+      if (revision.length === 0 || ProfileRepository.revisionOf(id) === revision) { return; }
+      const impact = await ProfileNodeChanges.activeImpact(id, revision, node);
+      if (impact.length > 0) { this.setRefreshImpact(id, impact); }
+    } catch (_error) {
+      // 刷新已完成，差异仍可在历史页重试。
+    }
+  }
+
+  private activeRefreshNode(id: string): string {
+    const orchestrator = ConnectionOrchestrator.instance();
+    return orchestrator.state === ConnState.CONNECTED && orchestrator.appliedProfile() === id
+      ? orchestrator.currentNodeName() : '';
+  }
+
   private async refreshOne(sub: Subscription): Promise<string> {
     if (this.refreshing || this.refreshingAll) {
       return 'skipped';
@@ -1587,10 +1613,12 @@ export struct SubscriptionSection {
     this.refreshing = true;
     this.refreshingIds = this.refreshingIds.concat([sub.id]);
     const oldRevision = ProfileRepository.exists(sub.id) ? ProfileRepository.revisionOf(sub.id) : '';
+    const activeNode = this.activeRefreshNode(sub.id);
     let outcome: string;
     try {
       const result = await this.service.refreshSubscription(sub.id, (): Promise<string> => this.requestAgeKey());
       outcome = this.recordRefresh(sub, result, oldRevision);
+      if (outcome !== 'failed') { await this.showRefreshImpact(sub.id, oldRevision, activeNode); }
     } catch (_error) {
       outcome = this.recordRefresh(sub, SubscriptionRefreshResult.fail(SubscriptionRefreshStatus.PARSE_ERROR, ''),
         oldRevision);
@@ -1600,7 +1628,7 @@ export struct SubscriptionSection {
       this.reload();
       this.drainFirstRefresh();
     }
-    this.toast(this.refreshIssues[sub.id] ?? `${sub.name} 已刷新`, 4000);
+    this.toast(this.refreshIssues[sub.id] ?? (this.refreshImpact[sub.id] || `${sub.name} 已刷新`), 4000);
     return outcome;
   }
 
@@ -1610,8 +1638,10 @@ export struct SubscriptionSection {
     if (snapshot.length === 0) { return; }
     const subscriptions = new Map<string, Subscription>();
     const revisions = new Map<string, string>();
+    const activeNodes = new Map<string, string>();
     for (const sub of snapshot) {
       subscriptions.set(sub.id, sub);
+      activeNodes.set(sub.id, this.activeRefreshNode(sub.id));
       revisions.set(sub.id, ProfileRepository.exists(sub.id) ? ProfileRepository.revisionOf(sub.id) : '');
     }
     this.refreshingAll = true;
@@ -1632,7 +1662,12 @@ export struct SubscriptionSection {
         }, (): boolean => false, (): Promise<string> => this.requestAgeKey(),
         (id: string, result: SubscriptionRefreshResult): void => {
           const sub = subscriptions.get(id);
-          if (sub !== undefined && this.recordRefresh(sub, result, revisions.get(id) ?? '') === 'warning') { warned++; }
+          if (sub !== undefined) {
+            const revision = revisions.get(id) ?? '';
+            const outcome = this.recordRefresh(sub, result, revision);
+            if (outcome === 'warning') { warned++; }
+            if (outcome !== 'failed') { this.showRefreshImpact(id, revision, activeNodes.get(id) ?? ''); }
+          }
         });
       const warnings = warned > 0 ? `，${warned} 项节点未加载` : '';
       this.toast(`刷新完成：${summary.okCount - warned} 成功，${summary.failCount} 失败${warnings}`, 4000);
@@ -1671,7 +1706,7 @@ export struct SubscriptionSection {
     }
   }
 
- 
+
 
   private openEdit(sub: Subscription): void {
     this.editTargetId = sub.id;
@@ -2014,7 +2049,7 @@ export struct SubscriptionSection {
     this.reload();
   }
 
- 
+
 
   private async deleteSub(id: string, name: string): Promise<void> {
     try {
@@ -2393,6 +2428,16 @@ export struct SubscriptionSection {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
+      if ((this.refreshImpact[sub.id] ?? '').length > 0) {
+        Row({ space: 8 }) {
+          Text(this.refreshImpact[sub.id]).fontSize(12).layoutWeight(1)
+            .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
+          Button('查看变化 / 回退').fontSize(12).height(34)
+            .onClick((): void => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/ProfileHistoryPage', params: { profileId: sub.id } });
+            })
+        }.width('100%')
+      }
       if ((this.refreshIssues[sub.id] ?? '').length > 0) {
         Row({ space: 8 }) {
           Text(this.refreshIssues[sub.id])

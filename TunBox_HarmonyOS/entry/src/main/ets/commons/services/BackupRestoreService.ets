@@ -82,11 +82,31 @@ class PreparedBackup {
 }
 
 export class BackupRestoreService {
+  private static missingSubscriptions(incoming: Subscription[], existing: Subscription[]): Subscription[] {
+    const ids = new Set<string>(existing.map((sub: Subscription): string => sub.id));
+    const names = new Set<string>(existing.map((sub: Subscription): string => sub.name.trim().toLowerCase()));
+    const urls = new Set<string>(existing.map((sub: Subscription): string => sub.url.trim()).filter((url: string): boolean => /^https?:/i.test(url)));
+    return incoming.filter((sub: Subscription): boolean => {
+      const name = sub.name.trim().toLowerCase();
+      const url = sub.url.trim();
+      if (ids.has(sub.id) || names.has(name) || urls.has(url) || ProfileRepository.exists(sub.id)) { return false; }
+      ids.add(sub.id);
+      names.add(name);
+      if (/^https?:/i.test(url)) { urls.add(url); }
+      return true;
+    });
+  }
+
   static previewImport(text: string): string {
     const backup = BackupRestoreService.prepare(text);
     if (!backup.replacesSubscriptions) { return '将恢复自定义规则和设置，保留本机订阅。'; }
     const names = backup.subscriptions.slice(0, 5).map((sub: Subscription): string => sub.name).join('、');
-    return '将覆盖现有订阅、节点和代理组。\n'
+    const existing = SubscriptionService.instance().subscriptions;
+    const added = BackupRestoreService.missingSubscriptions(backup.subscriptions, existing).length;
+    const sameName = backup.subscriptions.filter((sub: Subscription): boolean => existing.some(
+      (local: Subscription): boolean => local.name.trim().toLowerCase() === sub.name.trim().toLowerCase())).length;
+    return '只添加缺少的订阅：新增 ' + added + '，跳过 ' + (backup.subscriptions.length - added)
+      + '（与本机同名 ' + sameName + '）。\n覆盖恢复：替换本机 ' + existing.length + ' 个订阅及其节点和代理组。\n'
       + '备份含 ' + backup.subscriptions.length + ' 个订阅、' + backup.nodes.length + ' 个节点、'
       + backup.profiles.length + ' 份配置。'
       + (names.length > 0 ? '\n订阅：' + names : '')
@@ -314,7 +334,7 @@ export class BackupRestoreService {
     }
   }
 
-  private static async commit(backup: PreparedBackup, service: SubscriptionService): Promise<void> {
+  private static async commit(backup: PreparedBackup, service: SubscriptionService, keepCurrent: boolean = false): Promise<void> {
     for (const entry of backup.profiles) {
       if (!ProfileRepository.write(entry.id, entry.yaml)) { throw new Error('写入订阅配置失败'); }
       if (backup.includesExtras) {
@@ -335,12 +355,12 @@ export class BackupRestoreService {
       const current = backup.currentId.length > 0 && ProfileRepository.exists(backup.currentId) ? backup.currentId
         : (backup.subscriptions.find((sub: Subscription): boolean =>
           sub.enabled && ProfileRepository.exists(sub.id))?.id ?? '');
-      await ProfileRepository.setCurrent(current, true);
+      if (!keepCurrent) { await ProfileRepository.setCurrent(current, true); }
       await service.restoreBackup(backup.subscriptions, backup.nodes, backup.groups, backup.hidden);
     }
   }
 
-  static async importJsonText(text: string, context: Context): Promise<RestoreOutcome> {
+  static async importJsonText(text: string, context: Context, mergeMissing: boolean = false): Promise<RestoreOutcome> {
     const result = new RestoreOutcome();
     const service = SubscriptionService.instance();
     try {
@@ -348,6 +368,30 @@ export class BackupRestoreService {
       await SettingsService.init(context);
       const backup = BackupRestoreService.prepare(text);
       return await service.runProfileMaintenance(async (): Promise<RestoreOutcome> => {
+        let newCount = 0;
+        let newNodes = 0;
+        let addedIds: Set<string> = new Set<string>();
+        if (mergeMissing) {
+          const additions = BackupRestoreService.missingSubscriptions(backup.subscriptions, service.subscriptions);
+          newCount = additions.length;
+          if (newCount === 0) {
+            result.message = '没有缺少的订阅';
+            return result;
+          }
+          addedIds = new Set<string>(additions.map((sub: Subscription): string => sub.id));
+          const addedNodes = backup.nodes.filter((node: ProxyNode): boolean => addedIds.has(node.subscriptionId));
+          newNodes = addedNodes.length;
+          backup.subscriptions = service.subscriptions.concat(additions);
+          backup.nodes = service.nodes.concat(addedNodes);
+          backup.groups = service.proxyGroups.concat(backup.groups.filter((group: ProxyGroup): boolean =>
+            addedIds.has(group.subscriptionId)));
+          backup.hidden = service.listHiddenKeys().concat(backup.hidden.filter((key: string): boolean =>
+            addedIds.has(key.split('|')[0])));
+          backup.profiles = backup.profiles.filter((profile: ProfileBackupEntry): boolean => addedIds.has(profile.id));
+          backup.secrets = backup.secrets.filter((secret: SubscriptionCredentialSource): boolean => addedIds.has(secret.id));
+          backup.settings = null;
+          backup.currentId = ProfileRepository.currentId();
+        }
         await BackupRestoreService.validateProfiles(backup);
         const settings = await SettingsService.load();
         if (backup.settings !== null) { backup.settings.proxyMode = settings.proxyMode; }
@@ -360,7 +404,7 @@ export class BackupRestoreService {
           !ProfileRepository.exists(profile.id));
         await BackupRestoreService.saveSnapshot(context, recoveryText);
         try {
-          await BackupRestoreService.commit(backup, service);
+          await BackupRestoreService.commit(backup, service, mergeMissing);
         } catch (error) {
           try {
             await BackupRestoreService.commit(recovery, service);
@@ -379,7 +423,7 @@ export class BackupRestoreService {
           return result;
         }
         const pending = backup.subscriptions.filter((sub: Subscription): boolean =>
-          sub.enabled && !ProfileRepository.exists(sub.id) && /^https?:\/\//i.test(sub.url))
+          (!mergeMissing || addedIds.has(sub.id)) && sub.enabled && !ProfileRepository.exists(sub.id) && /^https?:\/\//i.test(sub.url))
           .map((sub: Subscription): string => sub.id);
         if (pending.length > 0) {
           setTimeout((): void => {
@@ -391,10 +435,11 @@ export class BackupRestoreService {
           }, 800);
         }
         result.ok = true;
-        result.subCount = backup.subscriptions.length;
-        result.nodeCount = backup.nodes.length;
+        result.subCount = mergeMissing ? newCount : backup.subscriptions.length;
+        result.nodeCount = mergeMissing ? newNodes : backup.nodes.length;
         result.message = backup.replacesSubscriptions ? '已恢复 ' + result.subCount + ' 个订阅、'
           + result.nodeCount + ' 个节点' : '已恢复自定义规则和设置';
+        if (mergeMissing) { result.message = '已添加 ' + newCount + ' 个订阅、' + newNodes + ' 个节点'; }
         if (pending.length > 0) { result.message += '，' + pending.length + ' 个旧订阅待刷新'; }
         return result;
       });
