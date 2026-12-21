@@ -3,6 +3,7 @@ import { http } from '@kit.NetworkKit';
 import { ConnState, ConnectionOrchestrator } from './ConnectionOrchestrator';
 import { CoreLogLine, CoreLogStream } from './CoreLogStream';
 import { SettingsService } from './SettingsService';
+import { TailscaleEvidence } from './TailscaleEvidence';
 import { TAILSCALE_OUTBOUND, TailscaleRouting } from '../config/TailscaleRouting';
 
 interface DnsAnswer {
@@ -19,6 +20,8 @@ export class TailscaleObservation {
   reachable: boolean = false;
   detail: string = '';
   verifiedHost: string = '';
+  observedAt: number = 0;
+  invalidatedAt: number = 0;
 }
 
 export class TailscaleSession {
@@ -76,7 +79,7 @@ export class TailscaleSession {
     if (host.length === 0) {
       // Kick the lazy outbound through its authenticated controller. This is a Tailscale-internal IP.
       await api.testLatencyDetailed(TAILSCALE_OUTBOUND, 'http://100.100.100.100/', 12000);
-      return revision === this.revision && this.current() ? '若尚未授权，请打开出现的登录链接。已授权时，可检查一台设备的 MagicDNS。' : '';
+      return revision === this.revision && this.current() ? '可检查 MagicDNS，或打开内网服务验证连接。' : '';
     }
     const addresses = await this.queryMagicDns(api, host);
     if (!this.current() || revision !== this.revision) { return ''; }
@@ -87,21 +90,37 @@ export class TailscaleSession {
     return '未解析到设备。请核对名称、Tailnet 后缀和该网络的 MagicDNS 设置。';
   }
 
-  async observe(suffix: string, preferredHost: string): Promise<TailscaleObservation> {
+  async observe(suffix: string, preferredHost: string, cacheDir: string): Promise<TailscaleObservation> {
     const output = new TailscaleObservation();
     const revision = ++this.revision;
-    const api = await this.orchestrator.activeTunnelLatencyApi(await SettingsService.loadSnapshot());
+    const snapshot = await SettingsService.loadSnapshot();
+    const api = await this.orchestrator.activeTunnelLatencyApi(snapshot);
     if (api === null || revision !== this.revision) { return output; }
     const config = this.orchestrator.kernelConfigSeq();
+    if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.currentProxyMode() !== 'rule') {
+      return output;
+    }
+    const evidence = TailscaleEvidence.read(cacheDir, api.currentPort(), snapshot.startedAt);
+    if (evidence !== null) {
+      if (evidence.connected) {
+        output.reachable = true;
+        output.observedAt = evidence.at;
+        output.detail = '本次 VPN 已验证内网访问';
+        return output;
+      }
+      output.invalidatedAt = evidence.at;
+    }
     const connections = await api.listConnections([TAILSCALE_OUTBOUND]);
     if (revision !== this.revision || config !== this.orchestrator.kernelConfigSeq()
       || this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.currentProxyMode() !== 'rule') {
       return output;
     }
     const connection = connections?.find((entry: ConnectionEntry): boolean =>
-      entry.download > 0 && entry.chains.includes(TAILSCALE_OUTBOUND) && entry.host !== '100.100.100.100');
+      entry.network.toLowerCase() === 'tcp' && entry.download > 0 && entry.chains.includes(TAILSCALE_OUTBOUND)
+      && entry.host !== '100.100.100.100' && entry.host.toLowerCase() !== 'fd7a:115c:a1e0::53');
     if (connection !== undefined) {
       output.reachable = true;
+      output.observedAt = Date.now();
       output.detail = '已验证内网连接';
       if (TailscaleRouting.validSuffix(suffix) && connection.host.toLowerCase().endsWith('.' + suffix)) {
         output.verifiedHost = connection.host.toLowerCase();
@@ -109,11 +128,13 @@ export class TailscaleSession {
       return output;
     }
     if (!TailscaleRouting.validSuffix(suffix) || !await this.monitor(api, revision)) { return output; }
-    const host = preferredHost.endsWith('.' + suffix) ? preferredHost : 'tunboxsub.' + suffix;
+    if (!preferredHost.endsWith('.' + suffix)) { return output; }
+    const host = preferredHost;
     const addresses = await this.queryMagicDns(api, host);
     if (this.current() && revision === this.revision && addresses.length > 0) {
       output.reachable = true;
-      output.detail = '已验证 MagicDNS';
+      output.observedAt = Date.now();
+      output.detail = 'MagicDNS 已解析 · ' + addresses.join('、');
       output.verifiedHost = host;
     }
     return output;

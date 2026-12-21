@@ -54,6 +54,7 @@ import { common } from '@kit.AbilityKit';
 import { GeoDataInstaller } from '../commons/services/GeoDataInstaller';
 import type Want from '@ohos.app.ability.Want';
 import { util } from '@kit.ArkTS';
+import { TailscaleEvidence } from '../commons/services/TailscaleEvidence';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { coreBridge } from '../core/CoreBridge';
 import { AppLogger } from '../commons/utils/AppLogger';
@@ -315,6 +316,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private lastStatusJson: string = '';
   /** 事件状态快照所在目录（cleanup 时删除兼容快照文件）。 */
   private heartbeatDir: string = '';
+  private readonly tailscaleEvidence: TailscaleEvidence = new TailscaleEvidence();
   /** Protect socket 请求轮询器，由 Go 核心请求逐 socket 绕过 VPN。 */
   private protectTimer: number = -1;
   /** protect 轮询当前间隔（自适应：空闲退避 / 命中回底线） */
@@ -1370,6 +1372,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private startCoreMonitor(): void {
     this.stopCoreMonitor();
     this.startLeaseTimer();
+    this.startTailscaleEvidence();
     this.startMemSampler();
     this.coreDeathStrikes = 0;
     this.coreMonitorTimer = UnifiedScheduler.every((): void => {
@@ -1381,6 +1384,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
           return;
         }
         if (alive) {
+          this.tailscaleEvidence.ensureConnected();
           this.coreDeathStrikes = 0;
           if (this.recoveryTimer >= 0) { clearTimeout(this.recoveryTimer); this.recoveryTimer = -1; }
           const now = Date.now();
@@ -1411,7 +1415,22 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     }, CORE_PROBE_MS);
   }
 
+  private startTailscaleEvidence(): void {
+    let text: string;
+    try {
+      text = this.readConfigText(this.configPathForCleanup);
+    } catch (_stagedError) {
+      try {
+        text = this.readConfigText(this.heartbeatDir + '/mihomo_config.yaml');
+      } catch (_activeError) {
+        return;
+      }
+    }
+    this.tailscaleEvidence.start(this.heartbeatDir, TunBoxVpnExtension.tryParseConfigJson(text));
+  }
+
   private stopCoreMonitor(): void {
+    this.tailscaleEvidence.stop();
     if (this.coreMonitorTimer >= 0) {
       UnifiedScheduler.clear(this.coreMonitorTimer);
       this.coreMonitorTimer = -1;
