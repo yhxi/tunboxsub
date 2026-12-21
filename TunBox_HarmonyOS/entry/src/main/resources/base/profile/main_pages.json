@@ -22,6 +22,7 @@
     "pages/SubscriptionPreviewPage",
     "pages/ProfileHistoryPage",
     "pages/DnsQueryPage",
+    "pages/TailscalePage",
     "pages/FormCardEditPage"
   ]
 }

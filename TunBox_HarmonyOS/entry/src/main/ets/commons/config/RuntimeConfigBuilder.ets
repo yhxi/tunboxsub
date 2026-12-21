@@ -1,3 +1,4 @@
+import { TailscaleRouting } from './TailscaleRouting';
 /**
  * 运行时配置唯一入口（一份 IR → 一份 YAML）
  *
@@ -107,6 +108,7 @@ export class RuntimeConfigMode {
  * 这正是「一份配置」的前提：决策输入相同 → 决策结果相同 → YAML 只差白名单那几行。
  */
 export class RuntimeConfigProfile {
+  tailscaleStateDir: string = '';
   /** 全部节点（生成器用它铺 proxies: 段）。 */
   nodes: ProxyNode[] = [];
   /** 用户设置（代理模式、日志级别、规则开关等）。 */
@@ -622,6 +624,11 @@ export class RuntimeConfigBuilder {
         finalYaml = builtProfile.yaml;
       }
     }
+    const selectionYaml = finalYaml;
+    if (tunEnabled && profile.settings.tailscaleEnabled && profile.tailscaleStateDir.length > 0) {
+      finalYaml = await TailscaleRouting.append(finalYaml, profile.tailscaleStateDir,
+        TailscaleRouting.normalizeSuffix(profile.settings.tailscaleSuffix), ipv6Enabled);
+    }
     const result = new RuntimeConfigResult();
     result.yaml = finalYaml;
     result.mode = mode;
@@ -654,7 +661,7 @@ export class RuntimeConfigBuilder {
         builtProfile.groups, builtProfile.rules, builtProfile.proxyNames,
         options.selectedNodeName);
     } else {
-      resolvedPin = RuntimeConfigBuilder.resolvePinTarget(finalYaml, options.selectedNodeName);
+      resolvedPin = RuntimeConfigBuilder.resolvePinTarget(selectionYaml, options.selectedNodeName);
     }
     result.smartGroupName = builtProfile !== null ? builtProfile.smartGroupName : '';
     result.usesSmartModel = builtProfile !== null && builtProfile.usesSmartModel;

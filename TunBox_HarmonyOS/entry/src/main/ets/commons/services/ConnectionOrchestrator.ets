@@ -4119,6 +4119,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     chainOverride: ProfileProxyChain | null = null): Promise<RuntimeConfigProfile> {
     const profile = new RuntimeConfigProfile();
     profile.settings = settings;
+    if (this.context !== null) { profile.tailscaleStateDir = this.context.filesDir + '/tailscale-state'; }
     profile.selectedNodeName = selectedNodeName;
     profile.mixedPort = ports.mixedPort;
     profile.apiPort = ports.apiPort;

@@ -503,6 +503,9 @@ export struct SettingsView {
               this.SettingsLink($r('app.media.ic_apps'), '功能模块', (): string => '红果短剧去广告与广告域名采集',
                 (): void => { router.pushUrl({ url: 'pages/FeatureModulesPage' }); })
               Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+              this.SettingsLink($r('app.media.ic_route'), 'Tailscale', (): string => '连接私有网络与 MagicDNS',
+                (): void => { router.pushUrl({ url: 'pages/TailscalePage' }); })
+              Divider().color(TunBoxColors.cardBorder(this.themeRevision))
               this.SettingsLink($r('app.media.ic_chart'), 'DNS 查询', (): string => '查看内核 DNS 解析记录',
                 (): void => { router.pushUrl({ url: 'pages/DnsQueryPage' }); })
               Divider().color(TunBoxColors.cardBorder(this.themeRevision))

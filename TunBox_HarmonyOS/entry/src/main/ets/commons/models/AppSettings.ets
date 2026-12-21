@@ -263,6 +263,8 @@ export class AppSettingsJson {
    * 与扩展下发的 TUN sentinel 始终保持同步，确保全设备 DNS 经内核处理。
    */
   dnsOverrideEnabled: boolean = true;
+  tailscaleEnabled: boolean = false;
+  tailscaleSuffix: string = '';
   /**
    * 订阅配额提醒（流量不足/即将到期发系统通知）。默认开启。
    * 阈值常量见 SubscriptionQuotaService：流量剩 <10% 或 3 天内到期。
@@ -452,6 +454,8 @@ export class AppSettings {
   ipv6Enabled: boolean = true;
   /** DNS 接管开关（默认 true；语义见 AppSettingsJson.dnsOverrideEnabled 注释） */
   dnsOverrideEnabled: boolean = true;
+  tailscaleEnabled: boolean = false;
+  tailscaleSuffix: string = '';
   /** 订阅配额提醒开关（默认 true；阈值见 SubscriptionQuotaService） */
   quotaNotifyEnabled: boolean = true;
   /** geo 资产下载源偏好：auto/jsdelivr/ghproxy/github（非法回落 auto） */
@@ -520,6 +524,8 @@ export class AppSettings {
     j.coreLogLevel = this.coreLogLevel;
     j.ipv6Enabled = this.ipv6Enabled;
     j.dnsOverrideEnabled = this.dnsOverrideEnabled;
+    j.tailscaleEnabled = this.tailscaleEnabled;
+    j.tailscaleSuffix = this.tailscaleSuffix;
     j.quotaNotifyEnabled = this.quotaNotifyEnabled;
     j.assetSource = this.assetSource;
     j.quotaAlertMarks = this.quotaAlertMarks;
@@ -839,6 +845,8 @@ export class AppSettings {
     // DNS 配置覆写缺字段默认开启；显式 false 优先使用已启用的订阅 DNS。
     // 两种来源都保留 DNS 与 TUN 劫持，订阅 DNS 不可用时回退应用默认块。
     s.dnsOverrideEnabled = j.dnsOverrideEnabled === false ? false : true;
+    s.tailscaleEnabled = j.tailscaleEnabled === true;
+    s.tailscaleSuffix = typeof j.tailscaleSuffix === 'string' ? j.tailscaleSuffix.slice(0, 80) : '';
     // 2026-10-23 用户口径：配额提醒恒开（设置页已去掉这个开关，默认就是开）。
     // 旧配置里存过 false 的也一律置 true —— 否则升级后「开关没了却也不提醒」，
     // 等于悄悄把功能弄丢。
