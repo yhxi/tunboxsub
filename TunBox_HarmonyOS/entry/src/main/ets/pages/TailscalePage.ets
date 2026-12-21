@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { TopNavBar } from '../components/TopNavBar';
 import { TailscaleRouting } from '../commons/config/TailscaleRouting';
 import { AppSettings } from '../commons/models/AppSettings';
-import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
+import { ConnState, ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SettingsService } from '../commons/services/SettingsService';
 import { TailscaleSession } from '../commons/services/TailscaleSession';
 import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
@@ -20,12 +20,25 @@ struct TailscalePage {
   @State private available: boolean = false;
   @State private busy: boolean = false;
   @State private pendingApply: boolean = false;
+  @State private vpnConnected: boolean = false;
+  @State private ruleMode: boolean = false;
+  @State private verified: boolean = false;
+  @State private statusDetail: string = '';
+  @State private checkingStatus: boolean = false;
+  private shown: boolean = false;
+  private statusTimer: number = -1;
+  private configStamp: number = -1;
+  private lastVerifiedAt: number = 0;
+  private verifiedHost: string = '';
   private visible: boolean = false;
   @State private savedEnabled: boolean = false;
   @State private savedSuffix: string = '';
   private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
+  private readonly vpnListener: () => void = (): void => { this.syncVpn(); };
   private readonly session = new TailscaleSession((url: string): void => {
-    if (this.visible) { this.login = url; }
+    if (this.visible && !this.verified) { this.login = url; }
+  }, (host: string, detail: string): void => {
+    if (this.visible) { this.recordVerification(host, detail); }
   });
 
   aboutToAppear(): void {
@@ -33,7 +46,26 @@ struct TailscalePage {
     this.load();
   }
 
+  onPageShow(): void {
+    this.shown = true;
+    this.orchestrator.addListener(this.vpnListener);
+    if (this.statusTimer < 0) {
+      this.statusTimer = setInterval((): void => { this.refreshStatus(); }, 12000);
+    }
+    this.refreshStatus();
+  }
+
+  onPageHide(): void {
+    this.shown = false;
+    this.orchestrator.removeListener(this.vpnListener);
+    if (this.statusTimer >= 0) {
+      clearInterval(this.statusTimer);
+      this.statusTimer = -1;
+    }
+  }
+
   aboutToDisappear(): void {
+    this.onPageHide();
     this.visible = false;
     this.login = '';
     this.session.close();
@@ -46,9 +78,79 @@ struct TailscalePage {
       this.savedEnabled = this.tailscaleOn = current.tailscaleEnabled;
       this.savedSuffix = this.suffix = current.tailscaleSuffix;
       this.available = true;
+      this.refreshStatus();
     } catch (_error) {
       this.message = '无法读取 Tailscale 设置。';
     }
+  }
+
+  private syncVpn(): void {
+    this.vpnConnected = this.orchestrator.state === ConnState.CONNECTED;
+    this.ruleMode = this.orchestrator.currentProxyMode() === 'rule';
+    const config = this.vpnConnected && this.ruleMode ? this.orchestrator.kernelConfigSeq() : -1;
+    if (config !== this.configStamp) {
+      this.configStamp = config;
+      this.resetVerification();
+      this.session.close();
+    }
+  }
+
+  private resetVerification(): void {
+    this.verified = false;
+    this.login = '';
+    this.statusDetail = '';
+    this.lastVerifiedAt = 0;
+  }
+
+  private recordVerification(host: string, detail: string): void {
+    this.verified = true;
+    this.login = '';
+    this.statusDetail = detail;
+    if (this.message.startsWith('若尚未授权') || this.message.startsWith('正在启动 Tailscale')
+      || this.message.startsWith('已应用。首次使用')) { this.message = ''; }
+    this.lastVerifiedAt = Date.now();
+    if (host.length > 0) { this.verifiedHost = host; }
+  }
+
+  private async refreshStatus(): Promise<void> {
+    this.syncVpn();
+    if (!this.shown || this.busy || this.checkingStatus || !this.savedEnabled
+      || this.pendingApply || !this.vpnConnected || !this.ruleMode) { return; }
+    if (this.verified && Date.now() - this.lastVerifiedAt >= 42000) { this.verified = false; }
+    this.checkingStatus = true;
+    const config = this.configStamp;
+    try {
+      const observation = await this.session.observe(this.savedSuffix, this.verifiedHost);
+      if (this.visible && this.shown && config === this.configStamp && observation.reachable) {
+        this.recordVerification(observation.verifiedHost, observation.detail);
+      }
+    } catch (_error) {
+      // A failed check does not establish whether the private network is disconnected.
+    } finally {
+      this.checkingStatus = false;
+    }
+  }
+
+  private connected(): boolean {
+    return this.verified && this.vpnConnected && this.ruleMode && !this.pendingApply;
+  }
+
+  private statusLabel(): string {
+    if (!this.available) { return '正在读取设置'; }
+    if (!this.savedEnabled) { return '未启用'; }
+    if (!this.vpnConnected) { return '等待 TunboxSub VPN'; }
+    if (!this.ruleMode) { return '等待切换到规则模式'; }
+    if (this.pendingApply) { return '等待应用设置'; }
+    if (this.connected()) { return '已连接'; }
+    if (this.login.length > 0) { return '等待授权'; }
+    return this.checkingStatus || this.busy ? '正在核对连接…' : '连接待验证';
+  }
+
+  private statusDescription(): string {
+    if (this.connected()) { return this.statusDetail; }
+    if (this.statusLabel() === '等待授权') { return '登录后返回此页，状态会自动刷新。'; }
+    if (this.statusLabel() === '连接待验证') { return '可检查 MagicDNS，或访问一台 Tailscale 设备后返回。'; }
+    return '';
   }
 
   private dirty(): boolean {
@@ -64,7 +166,7 @@ struct TailscalePage {
     }
     this.busy = true;
     this.message = '正在应用 Tailscale 设置…';
-    this.login = '';
+    this.resetVerification();
     this.session.close();
     try {
       const expected = (await this.orchestrator.authorityState()).connected;
@@ -86,16 +188,18 @@ struct TailscalePage {
       this.message = '应用未确认，请重试。';
     } finally {
       this.busy = false;
+      this.refreshStatus();
     }
   }
 
   private async check(host: string = ''): Promise<void> {
+    this.syncVpn();
     if (this.busy || this.pendingApply || this.dirty() || !this.savedEnabled) { return; }
     this.busy = true;
     this.message = host.length > 0 ? '正在检查 MagicDNS…' : '正在启动 Tailscale…';
     try {
       const result = await this.session.check(host);
-      if (this.visible && result.length > 0) { this.message = result; }
+      if (this.visible && result.length > 0 && (host.length > 0 || !this.connected())) { this.message = result; }
     } catch (_error) {
       if (this.visible) { this.message = '未能检查 Tailscale，请重试。'; }
     } finally {
@@ -117,11 +221,30 @@ struct TailscalePage {
     }
   }
 
+  @Builder
+  ConnectionStatus() {
+    Row({ space: 11 }) {
+      Row().width(10).height(10).borderRadius(5).backgroundColor(this.connected()
+        ? TunBoxColors.success : TunBoxColors.primaryFor(this.themeRevision))
+      Column({ space: 4 }) {
+        Text(this.statusLabel()).width('100%').fontSize(19).fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        if (this.statusDescription().length > 0) {
+          Text(this.statusDescription()).width('100%').fontSize(12)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+    }.width('100%').alignItems(VerticalAlign.Center).padding(16).borderRadius(TunBoxGeometry.cardRadius)
+      .backgroundColor(this.connected()
+        ? TunBoxColors.successTint : TunBoxColors.surfaceCard(this.themeRevision))
+  }
+
   build() {
     Column() {
       TopNavBar({ title: 'Tailscale', hasBack: true })
       Scroll() {
         Column({ space: 14 }) {
+          this.ConnectionStatus()
           Column({ space: 10 }) {
             Row() {
               Text('在 TunboxSub 内运行').fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
@@ -145,11 +268,13 @@ struct TailscalePage {
               .width('100%').height(44).enabled(this.available && !this.busy && (this.dirty() || this.pendingApply))
               .onClick((): void => { this.apply(this.pendingApply); })
             if (this.savedEnabled) {
-              Button('连接或授权').width('100%').height(44)
+              Button(this.connected() ? '重新检查连接' : '连接或授权').width('100%').height(44)
                 .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
                 .fontColor(TunBoxColors.textOnPrimaryFor(this.themeRevision)).enabled(!this.busy && !this.dirty() && !this.pendingApply)
-                .onClick((): void => { this.check(); })
-              if (this.login.length > 0) {
+                .onClick((): void => {
+                  if (this.connected()) { this.refreshStatus(); } else { this.check(); }
+                })
+              if (this.login.length > 0 && !this.connected() && this.vpnConnected && this.ruleMode) {
                 Button('打开 Tailscale 登录').width('100%').height(44)
                   .onClick((): void => { this.openLogin(); })
               }

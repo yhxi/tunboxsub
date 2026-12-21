@@ -1,3 +1,4 @@
+import { ClashApiService, ConnectionEntry } from './ClashApiService';
 import { http } from '@kit.NetworkKit';
 import { ConnState, ConnectionOrchestrator } from './ConnectionOrchestrator';
 import { CoreLogLine, CoreLogStream } from './CoreLogStream';
@@ -14,7 +15,22 @@ interface DnsReply {
   Answer?: DnsAnswer[];
 }
 
+export class TailscaleObservation {
+  reachable: boolean = false;
+  detail: string = '';
+  verifiedHost: string = '';
+}
+
 export class TailscaleSession {
+  static isTailnetIPv4(address: string): boolean {
+    const parts = address.split('.');
+    if (parts.length !== 4 || !parts.every((part: string): boolean =>
+      /^\d{1,3}$/.test(part) && Number(part) <= 255)) { return false; }
+    const block = Number(parts[1]);
+    return parts[0] === '100' && block >= 64 && block <= 127
+      && address !== '100.100.100.100';
+  }
+
   private readonly stream = new CoreLogStream((line: CoreLogLine): void => {
     const url = TailscaleRouting.loginUrl(line.text);
     if (url.length > 0 && this.current()) { this.onLogin(url); }
@@ -24,9 +40,11 @@ export class TailscaleSession {
   private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
 
   private readonly onLogin: (url: string) => void;
+  private readonly onVerified: (host: string, detail: string) => void;
 
-  constructor(onLogin: (url: string) => void) {
+  constructor(onLogin: (url: string) => void, onVerified: (host: string, detail: string) => void) {
     this.onLogin = onLogin;
+    this.onVerified = onVerified;
   }
 
   current(): boolean {
@@ -52,38 +70,85 @@ export class TailscaleSession {
     const api = await this.orchestrator.activeTunnelLatencyApi(await SettingsService.loadSnapshot());
     if (revision !== this.revision) { return ''; }
     if (api === null) { return '请先连接 TunboxSub VPN。'; }
-    this.config = this.orchestrator.kernelConfigSeq();
-    if (this.stream.phase() !== 'open') {
-      this.stream.connect(api.currentPort(), api.currentSecret(), 'info');
-      for (let attempt = 0; attempt < 25 && this.stream.phase() === 'connecting'; attempt++) {
-        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 120); });
-        if (revision !== this.revision) { return ''; }
-      }
+    if (!await this.monitor(api, revision)) {
+      return revision === this.revision ? '暂时无法连接 VPN 内核，请重试。' : '';
     }
-    if (this.stream.phase() !== 'open') { return '暂时无法连接 VPN 内核，请重试。'; }
     if (host.length === 0) {
       // Kick the lazy outbound through its authenticated controller. This is a Tailscale-internal IP.
       await api.testLatencyDetailed(TAILSCALE_OUTBOUND, 'http://100.100.100.100/', 12000);
       return revision === this.revision && this.current() ? '若尚未授权，请打开出现的登录链接。已授权时，可检查一台设备的 MagicDNS。' : '';
     }
+    const addresses = await this.queryMagicDns(api, host);
+    if (!this.current() || revision !== this.revision) { return ''; }
+    if (addresses.length > 0) {
+      this.onVerified(host, 'MagicDNS 已解析 · ' + addresses.join('、'));
+      return 'MagicDNS 已解析 · ' + addresses.join('、');
+    }
+    return '未解析到设备。请核对名称、Tailnet 后缀和该网络的 MagicDNS 设置。';
+  }
+
+  async observe(suffix: string, preferredHost: string): Promise<TailscaleObservation> {
+    const output = new TailscaleObservation();
+    const revision = ++this.revision;
+    const api = await this.orchestrator.activeTunnelLatencyApi(await SettingsService.loadSnapshot());
+    if (api === null || revision !== this.revision) { return output; }
+    const config = this.orchestrator.kernelConfigSeq();
+    const connections = await api.listConnections([TAILSCALE_OUTBOUND]);
+    if (revision !== this.revision || config !== this.orchestrator.kernelConfigSeq()
+      || this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.currentProxyMode() !== 'rule') {
+      return output;
+    }
+    const connection = connections?.find((entry: ConnectionEntry): boolean =>
+      entry.download > 0 && entry.chains.includes(TAILSCALE_OUTBOUND) && entry.host !== '100.100.100.100');
+    if (connection !== undefined) {
+      output.reachable = true;
+      output.detail = '已验证内网连接';
+      if (TailscaleRouting.validSuffix(suffix) && connection.host.toLowerCase().endsWith('.' + suffix)) {
+        output.verifiedHost = connection.host.toLowerCase();
+      }
+      return output;
+    }
+    if (!TailscaleRouting.validSuffix(suffix) || !await this.monitor(api, revision)) { return output; }
+    const host = preferredHost.endsWith('.' + suffix) ? preferredHost : 'tunboxsub.' + suffix;
+    const addresses = await this.queryMagicDns(api, host);
+    if (this.current() && revision === this.revision && addresses.length > 0) {
+      output.reachable = true;
+      output.detail = '已验证 MagicDNS';
+      output.verifiedHost = host;
+    }
+    return output;
+  }
+
+  private async monitor(api: ClashApiService, revision: number): Promise<boolean> {
+    const config = this.orchestrator.kernelConfigSeq();
+    if (this.config !== config || this.stream.phase() !== 'open') {
+      this.config = config;
+      this.stream.connect(api.currentPort(), api.currentSecret(), 'info');
+      for (let attempt = 0; attempt < 25 && this.stream.phase() === 'connecting'; attempt++) {
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 120); });
+        if (revision !== this.revision) { return false; }
+      }
+    }
+    return this.current() && revision === this.revision && this.stream.phase() === 'open';
+  }
+
+  private async queryMagicDns(api: ClashApiService, host: string): Promise<string[]> {
     const request = http.createHttp();
     try {
       const reply = await request.request('http://127.0.0.1:' + api.currentPort()
         + '/dns/query?type=A&name=' + encodeURIComponent(host), {
         method: http.RequestMethod.GET, expectDataType: http.HttpDataType.STRING,
         header: { 'Authorization': 'Bearer ' + api.currentSecret() },
-        usingProxy: false, connectTimeout: 3000, readTimeout: 14000
+        usingProxy: false, usingCache: false, connectTimeout: 3000, readTimeout: 14000
       });
-      if (!this.current() || revision !== this.revision) { return ''; }
-      if (reply.responseCode === 200 && typeof reply.result === 'string') {
-        const result = JSON.parse(reply.result) as DnsReply;
-        const addresses = (result.Answer ?? []).filter((answer: DnsAnswer): boolean =>
-          answer.type === 1 && typeof answer.data === 'string').map((answer: DnsAnswer): string => answer.data ?? '');
-        if (result.Status === 0 && addresses.length > 0) { return 'MagicDNS 已解析 · ' + addresses.join('、'); }
-      }
-      return '未解析到设备。请核对名称、Tailnet 后缀和该网络的 MagicDNS 设置。';
+      if (reply.responseCode !== 200 || typeof reply.result !== 'string') { return []; }
+      const result = JSON.parse(reply.result) as DnsReply;
+      if (result.Status !== 0 || !Array.isArray(result.Answer)) { return []; }
+      return result.Answer.filter((answer: DnsAnswer): boolean =>
+        answer.type === 1 && TailscaleSession.isTailnetIPv4(answer.data ?? ''))
+        .map((answer: DnsAnswer): string => answer.data ?? '');
     } catch (_error) {
-      return revision === this.revision && this.current() ? 'MagicDNS 未响应，请确认已授权并重试。' : '';
+      return [];
     } finally {
       request.destroy();
     }
