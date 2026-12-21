@@ -21,8 +21,8 @@ struct TailscalePage {
   @State private busy: boolean = false;
   @State private pendingApply: boolean = false;
   private visible: boolean = false;
-  private savedEnabled: boolean = false;
-  private savedSuffix: string = '';
+  @State private savedEnabled: boolean = false;
+  @State private savedSuffix: string = '';
   private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
   private readonly session = new TailscaleSession((url: string): void => {
     if (this.visible) { this.login = url; }
@@ -144,16 +144,20 @@ struct TailscalePage {
             Button(this.pendingApply && !this.dirty() ? '重试应用' : '应用设置')
               .width('100%').height(44).enabled(this.available && !this.busy && (this.dirty() || this.pendingApply))
               .onClick((): void => { this.apply(this.pendingApply); })
-          }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadius)
-            .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-          if (this.savedEnabled) {
-            Column({ space: 10 }) {
-              Button('连接或授权').width('100%').height(44).enabled(!this.busy && !this.dirty() && !this.pendingApply)
+            if (this.savedEnabled) {
+              Button('连接或授权').width('100%').height(44)
+                .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+                .fontColor(TunBoxColors.textOnPrimaryFor(this.themeRevision)).enabled(!this.busy && !this.dirty() && !this.pendingApply)
                 .onClick((): void => { this.check(); })
               if (this.login.length > 0) {
                 Button('打开 Tailscale 登录').width('100%').height(44)
                   .onClick((): void => { this.openLogin(); })
               }
+            }
+          }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadius)
+            .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+          if (this.savedEnabled && this.savedSuffix.length > 0) {
+            Column({ space: 10 }) {
               if (this.savedSuffix.length > 0) {
                 TextInput({ text: this.host, placeholder: '例如 nas.' + this.savedSuffix }).maxLength(253)
                   .width('100%').height(42).enabled(!this.busy).accessibilityText('待检查的设备域名')
