@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/metacubex/tailscale/envknob"
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/net/netmon"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
@@ -284,6 +286,88 @@ func (t *Tailscale) applyPrefs(ctx context.Context) error {
 	}
 	_, err = lc.EditPrefs(ctx, mp)
 	return err
+}
+
+type tunboxTailnetDevice struct {
+	Name   string   `json:"name"`
+	IPs    []string `json:"ips"`
+	Online bool     `json:"online"`
+}
+
+type tunboxTailnetView struct {
+	State   string                `json:"state"`
+	AuthURL string                `json:"authUrl,omitempty"`
+	Devices []tunboxTailnetDevice `json:"devices,omitempty"`
+}
+
+// TunboxTailnetStatus reads the existing tsnet backend. It never changes proxy
+// rules, preferences, selections, or keys, and does not probe any peers.
+func (t *Tailscale) TunboxTailnetStatus(ctx context.Context) (any, error) {
+	if t.ctx.Err() != nil {
+		return nil, t.ctx.Err()
+	}
+	if err := t.start(); err != nil {
+		return nil, err
+	}
+	client, err := t.server.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	status, err := client.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return tunboxTailnetSnapshot(status), nil
+}
+
+func tunboxTailnetSnapshot(status *ipnstate.Status) tunboxTailnetView {
+	view := tunboxTailnetView{State: "connecting"}
+	switch status.BackendState {
+	case ipn.NeedsLogin.String():
+		view.State, view.AuthURL = "needs-login", status.AuthURL
+	case ipn.NeedsMachineAuth.String():
+		view.State = "needs-approval"
+	case ipn.Running.String():
+		view.State = "running"
+		suffix := status.MagicDNSSuffix
+		if status.CurrentTailnet != nil {
+			suffix = status.CurrentTailnet.MagicDNSSuffix
+		}
+		suffix = strings.ToLower(strings.Trim(strings.TrimSpace(suffix), "."))
+		if suffix == "" {
+			return view
+		}
+		for _, peer := range status.Peer {
+			if peer == nil || !peer.InNetworkMap || peer.ShareeNode || len(peer.TailscaleIPs) == 0 {
+				continue
+			}
+			dns := strings.ToLower(strings.TrimSuffix(peer.DNSName, "."))
+			name, sameTailnet := strings.CutSuffix(dns, "."+suffix)
+			if !sameTailnet || name == "" || strings.Contains(name, ".") {
+				continue
+			}
+			device := tunboxTailnetDevice{Name: name, Online: peer.Online}
+			for _, ip := range peer.TailscaleIPs {
+				if ip.IsValid() {
+					device.IPs = append(device.IPs, ip.String())
+				}
+			}
+			if len(device.IPs) > 0 {
+				view.Devices = append(view.Devices, device)
+			}
+		}
+		sort.Slice(view.Devices, func(i, j int) bool {
+			left, right := view.Devices[i], view.Devices[j]
+			if left.Online != right.Online {
+				return left.Online
+			}
+			if left.Name != right.Name {
+				return left.Name < right.Name
+			}
+			return left.IPs[0] < right.IPs[0]
+		})
+	}
+	return view
 }
 
 func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {

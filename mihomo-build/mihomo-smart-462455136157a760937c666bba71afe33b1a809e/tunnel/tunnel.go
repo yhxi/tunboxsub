@@ -220,6 +220,13 @@ func Proxies() map[string]C.Proxy {
 	return proxies
 }
 
+// ConfiguredProxy reads a static outbound from the currently applied profile.
+func ConfiguredProxy(name string) C.Proxy {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return proxies[name]
+}
+
 // AllProxies is the controller's live catalog, including loaded provider nodes.
 // Copy the config maps under the lock; never add dynamic nodes to the forwarding
 // map. Static names win, then providers in stable name order (also used by JSON).

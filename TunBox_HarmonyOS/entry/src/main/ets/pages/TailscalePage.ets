@@ -4,7 +4,7 @@ import { TailscaleRouting } from '../commons/config/TailscaleRouting';
 import { AppSettings } from '../commons/models/AppSettings';
 import { ConnState, ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SettingsService } from '../commons/services/SettingsService';
-import { TailscaleSession } from '../commons/services/TailscaleSession';
+import { TailscaleDevice, TailscaleSession } from '../commons/services/TailscaleSession';
 import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
 
@@ -25,6 +25,10 @@ struct TailscalePage {
   @State private verified: boolean = false;
   @State private statusDetail: string = '';
   @State private checkingStatus: boolean = false;
+  @State private backendState: string = '';
+  @State private devices: TailscaleDevice[] = [];
+  @State private devicesStale: boolean = false;
+  @State private deviceLimit: number = 30;
   private shown: boolean = false;
   private statusTimer: number = -1;
   private configStamp: number = -1;
@@ -108,6 +112,10 @@ struct TailscalePage {
     this.statusDetail = '';
     this.lastVerifiedAt = 0;
     this.loginAt = 0;
+    this.backendState = '';
+    this.devices = [];
+    this.devicesStale = false;
+    this.deviceLimit = 30;
   }
 
   private recordVerification(host: string, detail: string, at: number = Date.now()): void {
@@ -132,6 +140,25 @@ struct TailscalePage {
       const observation = await this.session.observe(this.savedSuffix, this.verifiedHost,
         (getContext(this) as common.UIAbilityContext).cacheDir);
       if (!this.visible || !this.shown || config !== this.configStamp) { return; }
+      if (observation.backend !== null) {
+        const backend = observation.backend;
+        this.backendState = backend.state;
+        this.devicesStale = false;
+        if (backend.state === 'running') {
+          this.devices = backend.devices ?? [];
+          this.recordVerification('', 'Tailscale 已接入私有网络');
+        } else {
+          this.devices = [];
+          this.deviceLimit = 30;
+          this.verified = false;
+          this.lastVerifiedAt = 0;
+          this.statusDetail = '';
+          this.login = backend.state === 'needs-login' ? backend.authUrl ?? '' : '';
+          this.loginAt = this.login.length > 0 ? Date.now() : 0;
+        }
+        return;
+      }
+      this.devicesStale = this.backendState === 'running';
       if (observation.invalidatedAt > 0 && observation.invalidatedAt >= this.lastVerifiedAt) {
         this.verified = false;
         this.statusDetail = '';
@@ -158,13 +185,18 @@ struct TailscalePage {
     if (!this.ruleMode) { return '等待切换到规则模式'; }
     if (this.pendingApply) { return '等待应用设置'; }
     if (this.connected()) { return '已连接'; }
-    if (this.login.length > 0) { return '等待授权'; }
+    if (this.login.length > 0 || this.backendState === 'needs-login') { return '等待授权'; }
+    if (this.backendState === 'needs-approval') { return '等待管理员批准'; }
+    if (this.backendState === 'connecting') { return '正在连接 Tailscale'; }
     return this.checkingStatus || this.busy ? '正在核对连接…' : '连接待验证';
   }
 
   private statusDescription(): string {
     if (this.connected()) { return this.statusDetail; }
-    if (this.statusLabel() === '等待授权') { return '登录后返回此页，状态会自动刷新。'; }
+    if (this.statusLabel() === '等待授权') {
+      return this.login.length > 0 ? '登录后返回此页，状态会自动刷新。' : '正在等待 Tailscale 提供授权链接。';
+    }
+    if (this.backendState === 'needs-approval') { return '请由 Tailnet 管理员批准此设备。'; }
     if (this.statusLabel() === '连接待验证') { return '可检查 MagicDNS，或访问一台 Tailscale 设备后返回。'; }
     return '';
   }
@@ -256,12 +288,50 @@ struct TailscalePage {
         ? TunBoxColors.successTint : TunBoxColors.surfaceCard(this.themeRevision))
   }
 
+  @Builder
+  TailnetDevices() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Text('Tailnet 设备').fontSize(17).fontWeight(FontWeight.Bold).layoutWeight(1)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Text(this.devicesStale ? '等待刷新' : this.devices.length + ' 台').fontSize(12)
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      }.width('100%')
+      if (this.devices.length === 0) {
+        Text(this.devicesStale ? '暂时无法获取设备状态' : '当前没有可见的其他设备')
+          .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+      }
+      ForEach(this.devices.slice(0, this.deviceLimit), (device: TailscaleDevice) => {
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text(device.name).fontSize(15).fontWeight(FontWeight.Medium)
+              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            Text(device.ips.join('\n')).fontSize(12).copyOption(CopyOptions.LocalDevice)
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text(this.devicesStale ? '待刷新' : device.online ? '在线' : '离线').fontSize(12)
+            .fontColor(device.online && !this.devicesStale ? TunBoxColors.success
+              : TunBoxTextColors.secondaryFor(this.themeRevision))
+        }.width('100%').padding({ top: 7, bottom: 7 })
+      }, (device: TailscaleDevice): string => device.name + '|' + device.ips.join('|') + '|' + device.online)
+      if (this.devices.length > this.deviceLimit) {
+        Button('显示更多设备').width('100%').height(40)
+          .onClick((): void => { this.deviceLimit += 30; })
+      }
+    }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadius)
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+  }
+
   build() {
     Column() {
       TopNavBar({ title: 'Tailscale', hasBack: true })
       Scroll() {
         Column({ space: 14 }) {
           this.ConnectionStatus()
+          if (this.savedEnabled && this.vpnConnected && this.ruleMode && !this.pendingApply
+            && this.backendState === 'running') {
+            this.TailnetDevices()
+          }
           Column({ space: 10 }) {
             Row() {
               Text('在 TunboxSub 内运行').fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
@@ -295,7 +365,7 @@ struct TailscalePage {
                   .enabled(this.vpnConnected && this.ruleMode && !this.busy && !this.checkingStatus
                     && !this.dirty() && !this.pendingApply)
                   .onClick((): void => {
-                    if (this.connected()) { this.refreshStatus(); } else { this.check(); }
+                    this.refreshStatus();
                   })
               }
             }

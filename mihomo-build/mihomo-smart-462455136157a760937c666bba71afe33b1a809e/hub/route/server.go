@@ -119,6 +119,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	r.Group(func(r chi.Router) {
 		if secret != "" {
 			r.Use(authentication(secret))
+			r.Get("/tunbox/tailscale/status", getTunboxTailnetStatus)
 		}
 		r.Get("/", hello)
 		r.Get("/logs", getLogs)

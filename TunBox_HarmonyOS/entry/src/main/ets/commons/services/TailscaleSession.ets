@@ -16,12 +16,25 @@ interface DnsReply {
   Answer?: DnsAnswer[];
 }
 
+export class TailscaleDevice {
+  name: string = '';
+  ips: string[] = [];
+  online: boolean = false;
+}
+
+class TailscaleBackendStatus {
+  state: string = '';
+  authUrl?: string;
+  devices?: TailscaleDevice[];
+}
+
 export class TailscaleObservation {
   reachable: boolean = false;
   detail: string = '';
   verifiedHost: string = '';
   observedAt: number = 0;
   invalidatedAt: number = 0;
+  backend: TailscaleBackendStatus | null = null;
 }
 
 export class TailscaleSession {
@@ -100,6 +113,16 @@ export class TailscaleSession {
     if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.currentProxyMode() !== 'rule') {
       return output;
     }
+    const backend = await this.backendStatus(api);
+    if (revision !== this.revision || config !== this.orchestrator.kernelConfigSeq()
+      || this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.currentProxyMode() !== 'rule') {
+      return output;
+    }
+    if (backend !== null) {
+      this.config = config;
+      output.backend = backend;
+      return output;
+    }
     const evidence = TailscaleEvidence.read(cacheDir, api.currentPort(), snapshot.startedAt);
     if (evidence !== null) {
       if (evidence.connected) {
@@ -138,6 +161,37 @@ export class TailscaleSession {
       output.verifiedHost = host;
     }
     return output;
+  }
+
+  private async backendStatus(api: ClashApiService): Promise<TailscaleBackendStatus | null> {
+    const request = http.createHttp();
+    try {
+      const reply = await request.request('http://127.0.0.1:' + api.currentPort() + '/tunbox/tailscale/status', {
+        method: http.RequestMethod.GET, expectDataType: http.HttpDataType.STRING,
+        header: { 'Authorization': 'Bearer ' + api.currentSecret() },
+        usingProxy: false, usingCache: false, connectTimeout: 2000, readTimeout: 5500
+      });
+      if (reply.responseCode !== 200 || typeof reply.result !== 'string') { return null; }
+      const status = JSON.parse(reply.result) as TailscaleBackendStatus;
+      if (!['running', 'needs-login', 'needs-approval', 'connecting'].includes(status.state)) { return null; }
+      if (status.state === 'needs-login') {
+        const url = status.authUrl ?? '';
+        status.authUrl = /^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]{6,128}$/.test(url) ? url : '';
+      }
+      if (status.state === 'running' && Array.isArray(status.devices)) {
+        status.devices = status.devices.filter((device: TailscaleDevice): boolean =>
+          /^[a-z0-9-]{1,63}$/.test(device.name) && typeof device.online === 'boolean' &&
+          Array.isArray(device.ips) && device.ips.length > 0 &&
+          device.ips.every((ip: string): boolean => typeof ip === 'string' && /^[a-fA-F0-9:.]{3,45}$/.test(ip)));
+      } else {
+        status.devices = [];
+      }
+      return status;
+    } catch (_error) {
+      return null;
+    } finally {
+      request.destroy();
+    }
   }
 
   private async monitor(api: ClashApiService, revision: number): Promise<boolean> {
