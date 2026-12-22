@@ -407,6 +407,25 @@ func (p *autoCloseProxyAdapter) Close() error {
 	return p.closeErr
 }
 
+// TunboxTailnetReader exposes the optional Tailscale status capability.
+type TunboxTailnetReader interface {
+	TunboxTailnetStatus(context.Context) (any, error)
+}
+
+// ReadTunboxTailnetStatus looks through the lifecycle wrapper without changing it.
+func ReadTunboxTailnetStatus(ctx context.Context, adapter C.ProxyAdapter) (status any, supported bool, err error) {
+	if wrapper, ok := adapter.(*autoCloseProxyAdapter); ok {
+		defer runtime.KeepAlive(wrapper)
+		adapter = wrapper.ProxyAdapter
+	}
+	reader, ok := adapter.(TunboxTailnetReader)
+	if !ok {
+		return nil, false, nil
+	}
+	status, err = reader.TunboxTailnetStatus(ctx)
+	return status, true, err
+}
+
 func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
 	proxy := &autoCloseProxyAdapter{
 		ProxyAdapter: adapter,

@@ -28,6 +28,7 @@ struct TailscalePage {
   @State private backendState: string = '';
   @State private devices: TailscaleDevice[] = [];
   @State private devicesStale: boolean = false;
+  @State private deviceLoadFailed: boolean = false;
   @State private deviceLimit: number = 30;
   private shown: boolean = false;
   private statusTimer: number = -1;
@@ -115,6 +116,7 @@ struct TailscalePage {
     this.backendState = '';
     this.devices = [];
     this.devicesStale = false;
+    this.deviceLoadFailed = false;
     this.deviceLimit = 30;
   }
 
@@ -140,6 +142,7 @@ struct TailscalePage {
       const observation = await this.session.observe(this.savedSuffix, this.verifiedHost,
         (getContext(this) as common.UIAbilityContext).cacheDir);
       if (!this.visible || !this.shown || config !== this.configStamp) { return; }
+      this.deviceLoadFailed = observation.backend === null;
       if (observation.backend !== null) {
         const backend = observation.backend;
         this.backendState = backend.state;
@@ -168,7 +171,10 @@ struct TailscalePage {
         this.recordVerification(observation.verifiedHost, observation.detail, observation.observedAt);
       }
     } catch (_error) {
-      // Retain confirmed session status if a check temporarily fails.
+      if (this.visible && this.shown && config === this.configStamp) {
+        this.deviceLoadFailed = true;
+        this.devicesStale = this.backendState === 'running';
+      }
     } finally {
       this.checkingStatus = false;
     }
@@ -288,17 +294,30 @@ struct TailscalePage {
         ? TunBoxColors.successTint : TunBoxColors.surfaceCard(this.themeRevision))
   }
 
+  private deviceListMessage(): string {
+    if (!this.vpnConnected) { return '连接 TunboxSub VPN 后查看设备。'; }
+    if (!this.ruleMode) { return '切换到规则模式后查看设备。'; }
+    if (this.pendingApply) { return '应用设置后查看设备。'; }
+    if (this.deviceLoadFailed) { return '暂时无法读取设备列表，可点「重新检查」重试。'; }
+    if (this.backendState === 'needs-login') { return '完成 Tailscale 授权后自动显示设备。'; }
+    if (this.backendState === 'needs-approval') { return '设备获管理员批准后自动显示列表。'; }
+    if (this.backendState === 'running') { return '当前没有可见的其他设备。'; }
+    return '正在读取设备…';
+  }
+
   @Builder
   TailnetDevices() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Text('Tailnet 设备').fontSize(17).fontWeight(FontWeight.Bold).layoutWeight(1)
           .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        Text(this.devicesStale ? '等待刷新' : this.devices.length + ' 台').fontSize(12)
-          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        if (this.backendState === 'running') {
+          Text(this.devicesStale ? '等待刷新' : this.devices.length + ' 台').fontSize(12)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        }
       }.width('100%')
       if (this.devices.length === 0) {
-        Text(this.devicesStale ? '暂时无法获取设备状态' : '当前没有可见的其他设备')
+        Text(this.deviceListMessage())
           .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       }
       ForEach(this.devices.slice(0, this.deviceLimit), (device: TailscaleDevice) => {
@@ -328,8 +347,7 @@ struct TailscalePage {
       Scroll() {
         Column({ space: 14 }) {
           this.ConnectionStatus()
-          if (this.savedEnabled && this.vpnConnected && this.ruleMode && !this.pendingApply
-            && this.backendState === 'running') {
+          if (this.savedEnabled) {
             this.TailnetDevices()
           }
           Column({ space: 10 }) {
