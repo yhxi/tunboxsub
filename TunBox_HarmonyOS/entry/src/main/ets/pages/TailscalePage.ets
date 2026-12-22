@@ -30,6 +30,7 @@ struct TailscalePage {
   @State private devicesStale: boolean = false;
   @State private deviceLoadFailed: boolean = false;
   @State private deviceLimit: number = 30;
+  @State private devicesExpanded: boolean = false;
   private shown: boolean = false;
   private statusTimer: number = -1;
   private configStamp: number = -1;
@@ -118,6 +119,7 @@ struct TailscalePage {
     this.devicesStale = false;
     this.deviceLoadFailed = false;
     this.deviceLimit = 30;
+    this.devicesExpanded = false;
   }
 
   private recordVerification(host: string, detail: string, at: number = Date.now()): void {
@@ -315,27 +317,35 @@ struct TailscalePage {
           Text(this.devicesStale ? '等待刷新' : this.devices.length + ' 台').fontSize(12)
             .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
         }
+        if (this.devices.length > 0) {
+          Button(this.devicesExpanded ? '收起' : '展开', { type: ButtonType.Normal })
+            .height(32).fontSize(13)
+            .accessibilityText(this.devicesExpanded ? '收起 Tailnet 设备列表' : '展开 Tailnet 设备列表')
+            .onClick((): void => { this.devicesExpanded = !this.devicesExpanded; })
+        }
       }.width('100%')
       if (this.devices.length === 0) {
         Text(this.deviceListMessage())
           .width('100%').fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       }
-      ForEach(this.devices.slice(0, this.deviceLimit), (device: TailscaleDevice) => {
-        Row({ space: 10 }) {
-          Column({ space: 3 }) {
-            Text(device.name).fontSize(15).fontWeight(FontWeight.Medium)
-              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-            Text(device.ips.join('\n')).fontSize(12).copyOption(CopyOptions.LocalDevice)
-              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Text(this.devicesStale ? '待刷新' : device.online ? '在线' : '离线').fontSize(12)
-            .fontColor(device.online && !this.devicesStale ? TunBoxColors.success
-              : TunBoxTextColors.secondaryFor(this.themeRevision))
-        }.width('100%').padding({ top: 7, bottom: 7 })
-      }, (device: TailscaleDevice): string => device.name + '|' + device.ips.join('|') + '|' + device.online)
-      if (this.devices.length > this.deviceLimit) {
-        Button('显示更多设备').width('100%').height(40)
-          .onClick((): void => { this.deviceLimit += 30; })
+      if (this.devicesExpanded) {
+        ForEach(this.devices.slice(0, this.deviceLimit), (device: TailscaleDevice) => {
+          Row({ space: 10 }) {
+            Column({ space: 3 }) {
+              Text(device.name).fontSize(15).fontWeight(FontWeight.Medium)
+                .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              Text(device.ips.join('\n')).fontSize(12).copyOption(CopyOptions.LocalDevice)
+                .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Text(this.devicesStale ? '待刷新' : device.online ? '在线' : '离线').fontSize(12)
+              .fontColor(device.online && !this.devicesStale ? TunBoxColors.success
+                : TunBoxTextColors.secondaryFor(this.themeRevision))
+          }.width('100%').padding({ top: 7, bottom: 7 })
+        }, (device: TailscaleDevice): string => device.name + '|' + device.ips.join('|') + '|' + device.online)
+        if (this.devices.length > this.deviceLimit) {
+          Button('显示更多设备').width('100%').height(40)
+            .onClick((): void => { this.deviceLimit += 30; })
+        }
       }
     }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadius)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
@@ -347,9 +357,6 @@ struct TailscalePage {
       Scroll() {
         Column({ space: 14 }) {
           this.ConnectionStatus()
-          if (this.savedEnabled) {
-            this.TailnetDevices()
-          }
           Column({ space: 10 }) {
             Row() {
               Text('在 TunboxSub 内运行').fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
@@ -405,6 +412,9 @@ struct TailscalePage {
           }
           if (this.message.length > 0) {
             Text(this.message).fontSize(13).width('100%').fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          }
+          if (this.savedEnabled) {
+            this.TailnetDevices()
           }
         }.width('100%').constraintSize({ maxWidth: 720 }).padding(16)
       }.width('100%').layoutWeight(1).align(Alignment.Top)

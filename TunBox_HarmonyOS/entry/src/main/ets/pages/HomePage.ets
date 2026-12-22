@@ -806,7 +806,7 @@ export struct HomePage {
     const route = this.connectedExit || this.currentNodeName || '当前线路';
     const checked = this.exitVerifiedAt > 0 ? new Date(this.exitVerifiedAt).toTimeString().slice(0, 5) : '';
     const status = checked.length > 0 ? '出口 ' + checked + ' 已验证'
-      : this.publicIpRefreshing ? '正在查询出口 IP…' : '出口 IP 暂未查到';
+      : this.publicIpRefreshing ? '正在查询出口 IP…' : this.publicIpError || '出口 IP 暂未查到';
     return mode + '模式 · ' + route + ' · ' + status;
   }
 
@@ -861,8 +861,13 @@ export struct HomePage {
     this.publicIpRefreshing = true;
     this.publicIpError = '';
     try {
-      const info: PublicIpInfo = await PublicIpService.query(trigger, state === ConnState.CONNECTED,
-        (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state);
+      const current = (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state;
+      if (state === ConnState.CONNECTED && !await this.orchestrator.ensureExitQueryRoute()) {
+        if (current() && this.publicIp.length === 0) { this.publicIpError = '出口查询通道暂未就绪'; }
+        return;
+      }
+      if (!current()) { return; }
+      const info: PublicIpInfo = await PublicIpService.query(trigger, state === ConnState.CONNECTED, current);
       if (seq !== this.ipQuerySeq) {
         // 已有更新的一次查询在跑：本结果作废，绝不覆盖（这就是旧版的核心 bug）
         return;
@@ -880,7 +885,7 @@ export struct HomePage {
           // 文案要指向可行动的操作（换节点/重试），而不是让用户以为只是"没显示出来"。
           // 注意：ip-api 被限流时也可能走到这里，所以措辞用「可能」而非断言。
           this.publicIpError = this.isConnected
-            ? '未取到出口 IP，点击重试或更换节点'
+            ? '出口 IP 暂未查到'
             : '未连接，点击重试';
         }
       }
@@ -889,7 +894,7 @@ export struct HomePage {
         AppLogger.warn('HomePage', `refreshPublicIp(${trigger}) threw: ${AppLogger.errText(e)}`);
         if (this.publicIp.length === 0) {
           this.publicIpError = this.isConnected
-            ? '未取到出口 IP，点击重试或更换节点'
+            ? '出口 IP 暂未查到'
             : '未连接，点击重试';
         }
       }

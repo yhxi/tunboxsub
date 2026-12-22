@@ -43,7 +43,7 @@ import { TunBoxNotifier } from './TunBoxNotifier';
 import { TaskProgressUpdater } from './TaskProgressUpdater';
 import {
   TunnelAuthorityState, resolveAuthority, parseExtensionStatus, ExtensionStatusView, deriveUiPhase,
-  readTunnelControllerPort
+  readTunnelControllerPort, readTunnelRuntimeConfig
 } from './TunnelAuthority';
 import {
   MAX_STATE_FILE_BYTES,
@@ -948,6 +948,25 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return ready;
   }
 
+  /** Reattach the app HTTP route to an already running VPN before querying its exit. */
+  async ensureExitQueryRoute(): Promise<boolean> {
+    if (this.state !== ConnState.CONNECTED || this.disconnectRequested) { return false; }
+    if (AppProxyRoute.isReady()) { return true; }
+    const seq = this.connectSeq;
+    try {
+      if (AppProxyRoute.activePort() > 0 && await AppProxyRoute.waitUntilReady(750)) {
+        return seq === this.connectSeq && this.state === ConnState.CONNECTED && !this.disconnectRequested;
+      }
+      const snapshot = await SettingsService.loadSnapshot();
+      if (seq !== this.connectSeq || this.state !== ConnState.CONNECTED || this.disconnectRequested) { return false; }
+      const restored = await this.restoreTunnelController(snapshot, true);
+      return restored && seq === this.connectSeq && this.state === ConnState.CONNECTED
+        && !this.disconnectRequested && AppProxyRoute.isReady();
+    } catch (_error) {
+      return false;
+    }
+  }
+
   /** 恢复真实隧道的 controller；只读本机配置头，凭据仍只从 AssetStore 获取。 */
   private async restoreTunnelController(snapshot: ConnectionSnapshot, verifyResponse: boolean,
     applyRoute: boolean = true): Promise<boolean> {
@@ -959,35 +978,40 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const seq = this.connectSeq;
     try {
-      // 生成器把 external-controller 放在第二行；只取 4 KiB，不扫描/记录整份订阅配置。
-      const header = await privateFs.readCappedAsync(`${this.context.cacheDir}/${CONFIG_FILE}`, 4096);
-      const match = header.ok
-        ? /^external-controller:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text) : null;
-      const port = match === null ? 0 : Number(match[1]);
-      if (port <= 0 || port > 65535) { return false; }
+      const configPath = this.context.cacheDir + '/' + CONFIG_FILE;
+      let config = await privateFs.readCappedAsync(configPath, 4096);
+      if (config.ok && config.truncated && config.text.trimStart().startsWith('{')) {
+        config = await privateFs.readCappedAsync(configPath, LEGACY_TUNNEL_CONFIG_LIMIT);
+      }
+      const runtime = readTunnelRuntimeConfig(config.ok ? config.text : '');
+      const savedPort = snapshot.controllerPort;
+      const port = Number.isInteger(savedPort) && savedPort > 0 && savedPort <= 65535
+        ? savedPort : runtime.controllerPort;
+      if (port <= 0) { return false; }
       const secret = await SettingsService.getApiSecret();
       if (secret.length === 0) { return false; }
       const probe = new ClashApiService();
       probe.setEndpoint(port, secret);
-      if (verifyResponse && !await probe.healthProbe()) { return false; }
+      const needsRoute = applyRoute && (!AppProxyRoute.isReady() || this.apiPort !== port
+        || this.sessionGeneration !== snapshot.sessionGeneration);
+      const liveMixed = needsRoute ? await probe.readAppProxyPort() : 0;
+      if (verifyResponse && liveMixed <= 0 && !await probe.healthProbe()) { return false; }
       if (seq !== this.connectSeq || this.disconnectRequested
         || !await this.isCurrentSession(snapshot.sessionGeneration)) {
         return false;
       }
       this.apiPort = port;
-      const mode = /^mode:[ \t]*(rule|global|direct)[ \t]*\r?$/m.exec(header.text);
-      if (mode !== null) { this.runtimeProxyMode = mode[1]; }
-      const mixed = /^mixed-port:[ \t]*(\d{1,5})[ \t]*\r?$/m.exec(header.text);
-      const dns = /^  listen:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text);
-      if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
-        this.mixedPort = Number(mixed[1]);
-      }
-      if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
-        this.dnsPort = Number(dns[1]);
+      if (runtime.controllerPort === port) {
+        if (runtime.mode.length > 0) { this.runtimeProxyMode = runtime.mode; }
+        if (runtime.dnsPort > 0) { this.dnsPort = runtime.dnsPort; }
+        if (!applyRoute && runtime.mixedPort > 0) { this.mixedPort = runtime.mixedPort; }
       }
       this.apiSecret = secret;
       this.api.setEndpoint(port, secret);
-      if (applyRoute) { await this.activateAppHttpProxy('restore'); }
+      if (needsRoute && liveMixed > 0) {
+        this.mixedPort = liveMixed;
+        await this.activateAppHttpProxy('restore');
+      }
       if (seq !== this.connectSeq || this.disconnectRequested
         || !await this.isCurrentSession(snapshot.sessionGeneration)) {
         return false;

@@ -111,25 +111,55 @@ export interface CoreLivenessProbe {
   coreSelfAlive?(): boolean;
 }
 
-/** Reads only the loopback controller address from a legacy runtime config. */
-export function readTunnelControllerPort(config: string): number {
+export class TunnelRuntimeConfig {
+  controllerPort: number = 0;
+  mixedPort: number = 0;
+  dnsPort: number = 0;
+  mode: string = '';
+}
+
+function localPort(value: Object | undefined): number {
+  const port = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d{1,5}$/.test(value) ? Number(value) : 0;
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+}
+
+function loopbackPort(value: Object | undefined): number {
+  const match = typeof value === 'string' ? /^127\.0\.0\.1:(\d{1,5})$/.exec(value) : null;
+  return match === null ? 0 : localPort(match[1]);
+}
+
+/** Reads the local tunnel settings from the legacy YAML header or the full JSON runtime configuration. */
+export function readTunnelRuntimeConfig(config: string): TunnelRuntimeConfig {
+  const runtime = new TunnelRuntimeConfig();
   const text = config.trimStart();
-  let address = '';
   if (text.startsWith('{')) {
     try {
       const fields = JSON.parse(text) as Record<string, Object>;
-      const value = fields['external-controller'];
-      if (typeof value === 'string') { address = value; }
+      runtime.controllerPort = loopbackPort(fields['external-controller']);
+      runtime.mixedPort = localPort(fields['mixed-port']);
+      const dns = fields['dns'] as Record<string, Object> | undefined;
+      runtime.dnsPort = loopbackPort(dns?.['listen']);
+      const mode = fields['mode'];
+      if (mode === 'rule' || mode === 'global' || mode === 'direct') { runtime.mode = mode as string; }
     } catch (_error) {
-      return 0;
+      return new TunnelRuntimeConfig();
     }
   } else {
-    const field = /^external-controller:[ \t]*(['"]?)(127\.0\.0\.1:\d{1,5})\1[ \t]*(?:#[^\r\n]*)?\r?$/m.exec(config);
-    if (field !== null) { address = field[2]; }
+    const controller = /^external-controller:[ \t]*(['"]?)(127\.0\.0\.1:\d{1,5})\1[ \t]*(?:#[^\r\n]*)?\r?$/m.exec(config);
+    const mixed = /^mixed-port:[ \t]*(['"]?)(\d{1,5})\1[ \t]*(?:#[^\r\n]*)?\r?$/m.exec(config);
+    const dns = /^  listen:[ \t]*(['"]?)(127\.0\.0\.1:\d{1,5})\1[ \t]*(?:#[^\r\n]*)?\r?$/m.exec(config);
+    const mode = /^mode:[ \t]*(rule|global|direct)[ \t]*\r?$/m.exec(config);
+    runtime.controllerPort = controller === null ? 0 : loopbackPort(controller[2]);
+    runtime.mixedPort = mixed === null ? 0 : localPort(mixed[2]);
+    runtime.dnsPort = dns === null ? 0 : loopbackPort(dns[2]);
+    runtime.mode = mode === null ? '' : mode[1];
   }
-  const match = /^127\.0\.0\.1:(\d{1,5})$/.exec(address);
-  const port = match === null ? 0 : Number(match[1]);
-  return port <= 65535 ? port : 0;
+  return runtime;
+}
+
+export function readTunnelControllerPort(config: string): number {
+  return readTunnelRuntimeConfig(config).controllerPort;
 }
 
 /** 权威快照：UI（卡片/通知/页面）唯一读取的状态来源 */

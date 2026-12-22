@@ -391,6 +391,30 @@ export class ClashApiService {
     }
   }
 
+  /** Reads the running core's authenticated mixed-port without changing the profile. */
+  async readAppProxyPort(): Promise<number> {
+    const request = http.createHttp();
+    try {
+      const response = await request.request(this.baseUrl() + '/configs', {
+        method: http.RequestMethod.GET,
+        header: this.authHeader(),
+        connectTimeout: 1500,
+        readTimeout: 1500,
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        usingProxy: false
+      });
+      if (response.responseCode !== 200 || typeof response.result !== 'string') { return 0; }
+      const config = JSON.parse(response.result) as Record<string, Object>;
+      const port = config['mixed-port'];
+      return typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+    } catch (_error) {
+      return 0;
+    } finally {
+      request.destroy();
+    }
+  }
+
   /** 切换选中节点。必须同时下发到 PROXY 组和 GLOBAL 组:
    *  mihomo 在 global(全局)模式下忽略具名 PROXY 组, 走隐式 GLOBAL 组; 若不设置
    *  GLOBAL, 它默认选 DIRECT → 全局模式下所有流量直连、被国内 DNS 污染打不开。
