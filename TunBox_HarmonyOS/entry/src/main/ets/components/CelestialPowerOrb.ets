@@ -3,10 +3,10 @@ import { TunBoxColors, TunBoxMotion } from '../theme/TunBoxTokens';
 import { ThemeService } from '../theme/ThemeService';
 import { OrbLayout } from './CelestialOrbLayout';
 
-const DIAL_SIZE: number = 226;
+const DIAL_SIZE: number = 208;
 const DIAL_CENTER: number = DIAL_SIZE / 2;
-const TRACK_RADIUS: number = 93;
-const TICK_RADIUS: number = 106;
+const TRACK_RADIUS: number = 84;
+const TICK_RADIUS: number = 97;
 const ROTATION_IDLE_MS: number = 80000;
 const ROTATION_ACTIVE_MS: number = 28800;
 
@@ -60,7 +60,7 @@ export struct CelestialPowerOrb {
         this.dial.stroke();
       }
       this.strokeArc(this.dial, TRACK_RADIUS, 6, dark ? '#3B3932' : '#E2DAD0', 0, 360);
-      this.strokeArc(this.dial, 76, 1, dark ? '#605B4E' : '#B7A99B', 0, 360);
+      this.strokeArc(this.dial, 67, 1, dark ? '#605B4E' : '#B7A99B', 0, 360);
     }
     if (this.arcsReady) {
       const accent = this.isConnected ? (ThemeService.isDark() ? '#73DE8A' : '#258144')

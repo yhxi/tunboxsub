@@ -2279,7 +2279,7 @@ export struct SubscriptionSection {
         Image(icon).width(18).height(18).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
       }
     }
-    .width(40).height(40)
+    .width(44).height(44)
     .borderRadius(TunBoxGeometry.pillRadius)
     .flexShrink(0)
     .accessibilityText(label)
@@ -2438,7 +2438,7 @@ export struct SubscriptionSection {
             })
         }.width('100%')
       }
-      if ((this.refreshIssues[sub.id] ?? '').length > 0) {
+      if (this.isRefreshingSub(sub.id)) { Text('正在刷新订阅…').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)) } else if ((this.refreshIssues[sub.id] ?? '').length > 0) {
         Row({ space: 8 }) {
           Text(this.refreshIssues[sub.id])
             .fontSize(12)

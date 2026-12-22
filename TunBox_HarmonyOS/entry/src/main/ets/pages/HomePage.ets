@@ -1,3 +1,4 @@
+
 import { CheckIds, HealthStatus, LinkHealthItem, runLinkHealthCheck } from '../commons/services/LinkHealthChecker';
 import { OrchestratorHealthProbes } from '../commons/services/OrchestratorHealthProbes';
 import { ProfileProxyChainStore } from '../commons/services/ProfileProxyChainStore';
@@ -87,6 +88,7 @@ export struct HomePage {
   @State private checkingConnection: boolean = false;
   @State private repairingConnection: boolean = false;
   @State publicIpError: string = '';
+  @State private publicIpLastQueryFailed: boolean = false;
   /**
    * 公网 IP 查询代次（2026-10-19 稳定性）。
    * 每次 refreshPublicIp 自增；回调只在「自己仍是最新一次」时写 UI。
@@ -750,8 +752,8 @@ export struct HomePage {
 
   @Builder
   SelectionModeButton(mode: string, label: string) {
-    Button(label, { type: ButtonType.Normal })
-      .constraintSize({ minHeight: 36 }).padding({ left: 12, right: 12 }).fontSize(13)
+    Button(this.autoSelectMode === mode ? '✓ ' + label : label, { type: ButtonType.Normal })
+      .constraintSize({ minHeight: 44 }).padding({ left: 12, right: 12 }).fontSize(13)
       .fontWeight(this.autoSelectMode === mode ? FontWeight.Bold : FontWeight.Medium)
       .fontColor(this.autoSelectMode === mode ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
         : TunBoxTextColors.secondaryFor(this.themeRevision))
@@ -802,12 +804,7 @@ export struct HomePage {
 
   private connectionOverview(): string {
     if (this.connectionIssue.length > 0) { return '连接异常 · ' + this.connectionIssue; }
-    const mode = this.proxyMode === 'global' ? '全局' : this.proxyMode === 'direct' ? '直连' : '规则';
-    const route = this.connectedExit || this.currentNodeName || '当前线路';
-    const checked = this.exitVerifiedAt > 0 ? new Date(this.exitVerifiedAt).toTimeString().slice(0, 5) : '';
-    const status = checked.length > 0 ? '出口 ' + checked + ' 已验证'
-      : this.publicIpRefreshing ? '正在查询出口 IP…' : this.publicIpError || '出口 IP 暂未查到';
-    return mode + '模式 · ' + route + ' · ' + status;
+    return '已连接';
   }
 
   private refreshDiagnostics(): void {
@@ -850,6 +847,7 @@ export struct HomePage {
     if (clearBefore) {
       this.publicIp = '';
       this.exitVerifiedAt = 0;
+	  this.publicIpLastQueryFailed = false;
       this.connectionIssue = '';
     }
     const state = this.orchestrator.state;
@@ -864,6 +862,7 @@ export struct HomePage {
       const current = (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state;
       if (state === ConnState.CONNECTED && !await this.orchestrator.ensureExitQueryRoute()) {
         if (current() && this.publicIp.length === 0) { this.publicIpError = '出口查询通道暂未就绪'; }
+		if (current()) { this.publicIpLastQueryFailed = true; }
         return;
       }
       if (!current()) { return; }
@@ -875,9 +874,11 @@ export struct HomePage {
       if (!this.pageMounted || this.orchestrator.state !== state) { return; }
       if (info.ip.length > 0) {
         this.publicIp = info.ip;
+		this.publicIpLastQueryFailed = false;
         this.exitVerifiedAt = state === ConnState.CONNECTED ? Date.now() : 0;
         this.publicIpError = '';
       } else {
+	    this.publicIpLastQueryFailed = true;
         // 保留上一次成功的值；只有从来没有成功过才显示失败文案。
         if (this.publicIp.length === 0) {
           // 已连接却连「主端点 + 备用端点」都拿不到 IP —— 这不是显示问题，
@@ -892,6 +893,7 @@ export struct HomePage {
     } catch (e) {
       if (seq === this.ipQuerySeq) {
         AppLogger.warn('HomePage', `refreshPublicIp(${trigger}) threw: ${AppLogger.errText(e)}`);
+		this.publicIpLastQueryFailed = true;
         if (this.publicIp.length === 0) {
           this.publicIpError = this.isConnected
             ? '出口 IP 暂未查到'
@@ -1000,7 +1002,7 @@ export struct HomePage {
 
   @Builder
   ProxyModeButton(mode: string, label: string) {
-    Button(label, { type: ButtonType.Normal })
+    Button(this.proxyMode === mode ? '✓ ' + label : label, { type: ButtonType.Normal })
       .layoutWeight(1)
       .constraintSize({ minHeight: 44 })
       .padding({ left: 4, right: 4 })
@@ -1091,7 +1093,7 @@ export struct HomePage {
                 isConnected: this.isConnected,
                 isConnecting: this.pendingStop || (!this.isConnected && (this.isConnecting || this.startFeedback)),
                 isStopping: this.pendingStop || this.isStopping,
-                ipText: this.isConnected ? this.publicIp : '',
+                ipText: '',
                 onToggle: (): void => {
                   this.toggleConnection();
                 }
@@ -1102,11 +1104,16 @@ export struct HomePage {
                 .fontWeight(FontWeight.Bold)
                 .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
               if (this.isConnected && this.routeSwitchStatus.length === 0 && !this.pendingStop && !this.isStopping) {
+                Text('点击拨盘断开').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+				if (this.publicIp.length > 0) { Text('出口 IP：' + this.publicIp).width('100%').textAlign(TextAlign.Center).fontSize(13).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).maxLines(2) }
+				if (this.publicIp.length > 0 && this.exitVerifiedAt > 0) { Text('最近验证：' + new Date(this.exitVerifiedAt).toLocaleString()).fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)) }
+                Text(this.publicIpRefreshing ? '正在验证出口...' : this.publicIpLastQueryFailed ? '出口查询失败' : this.publicIp.length > 0 ? '出口已验证' : '出口未验证')
+                  .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
                 if (this.connectionIssue.length > 0) {
                   Button(this.repairingConnection ? '正在恢复…' : '重建 VPN 连接').height(36).fontSize(12)
                     .enabled(!this.repairingConnection)
                     .onClick((): void => { this.repairConnection(); })
-                } else if (!this.publicIpRefreshing && this.publicIp.length === 0) {
+                } else if (!this.publicIpRefreshing && (this.publicIpLastQueryFailed || this.publicIp.length === 0)) {
                   Button('重试出口查询').height(36).fontSize(12)
                     .onClick((): void => { this.refreshPublicIp('home-exit-ip-retry'); })
                 }
@@ -1157,6 +1164,7 @@ export struct HomePage {
                   .fontSize(13).fontWeight(FontWeight.Medium)
                   .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).layoutWeight(1)
                 Row({ space: 3 }) {
+				  Text('选点方式').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
                   this.SelectionModeButton(AutoSelectModes.AUTO, '自动')
                   this.SelectionModeButton(AutoSelectModes.MANUAL, '手动')
                 }
@@ -1193,6 +1201,7 @@ export struct HomePage {
                   .accessibilityDescription('入口节点到出口节点')
               }
               Divider().color(TunBoxColors.cardBorder(this.themeRevision)).width('100%')
+			  Text('路由模式').width('100%').fontSize(13).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
               Row({ space: 2 }) {
                 this.ProxyModeButton('rule', '规则')
                 this.ProxyModeButton('global', '全局')
