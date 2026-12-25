@@ -6,6 +6,14 @@
  * 枚举在模块初始化时是 undefined）。这里做成零依赖叶子模块，
  * 编排器再 `export { ConnState }` 保持既有页面 import 不变。
  */
+export enum ConnectionFailureKind {
+  DIAGNOSTIC = 'diagnostic',
+  SUBSCRIPTION = 'subscription',
+  NODE = 'node',
+  APP_ROUTING = 'app-routing',
+  VPN_PERMISSION = 'vpn-permission'
+}
+
 export enum ConnState {
   /** 未连接（含首次启动、用户主动断开之后）。 */
   DISCONNECTED = 0,

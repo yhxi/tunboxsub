@@ -28,6 +28,7 @@ import { SubscriptionSection } from '../components/SubscriptionSection';
 import { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
 import { TabLifecycleBridge } from '../commons/utils/TabLifecycleBridge';
 import { ConnectionOrchestrator, ConnState, ProxyModeApply } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionFailureKind, isBusyState } from '../commons/services/connection/ConnState';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { SettingsService } from '../commons/services/SettingsService';
 import { PublicIpService } from '../commons/services/PublicIpService';
@@ -275,6 +276,7 @@ export struct HomePage {
     }
     const wasConnected: boolean = this.isConnected;
     this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
+    if (this.isConnected) { this.missingConnectionTarget = false; }
     // 连接状态翻转时作废在飞的 IP 查询（2026-10-19 稳定性）：
     // 出口从「本机宽带」变成「代理」或反过来，旧查询的结论对新状态无意义；
     // 若让它晚到并写 UI，就会出现「刚连上显示的还是直连 IP / 刚断开显示代理 IP」。
@@ -312,9 +314,7 @@ export struct HomePage {
     }
     this.isStopping = this.orchestrator.state === ConnState.DISCONNECTING;
     this.isRecovering = this.orchestrator.state === ConnState.RECOVERING;
-    this.isConnecting = this.orchestrator.state === ConnState.CONNECTING
-      || this.orchestrator.state === ConnState.DISCONNECTING
-      || this.orchestrator.state === ConnState.RECOVERING;
+    this.isConnecting = isBusyState(this.orchestrator.state);
     this.syncMiniConnectionState();
     this.errorMessage = this.missingConnectionTarget && !this.isConnected ? '暂无可用节点' : this.orchestrator.lastError;
     this.refreshDisplayNode();
@@ -579,6 +579,10 @@ export struct HomePage {
   /** 节点就绪：停看门狗 + 若用户在加载中点了启动则补连一次。 */
   private onNodesBecameReady(): void {
     this.nodesLoading = false;
+    if (this.missingConnectionTarget) {
+      this.missingConnectionTarget = false;
+      this.errorMessage = '';
+    }
     this.stopNodeReadinessWatch();
     if (this.pendingConnectAfterNodes) {
       this.pendingConnectAfterNodes = false;
@@ -772,16 +776,14 @@ export struct HomePage {
 
   private failureAction(): string {
     if (this.isConnected) { return '查看诊断'; }
-    const reason = this.errorMessage;
-    if (/暂无可用节点|没有可用节点|内核拒绝了订阅|内核拒绝了配置文件/.test(reason)) {
-      return this.subs.subscriptions.length > 0 ? '刷新订阅' : '添加订阅';
+    const kind = this.missingConnectionTarget ? ConnectionFailureKind.SUBSCRIPTION : this.orchestrator.lastFailureKind;
+    switch (kind) {
+      case ConnectionFailureKind.SUBSCRIPTION: return this.subs.subscriptions.length > 0 ? '刷新订阅' : '添加订阅';
+      case ConnectionFailureKind.NODE: return '更换节点';
+      case ConnectionFailureKind.APP_ROUTING: return '检查应用分流';
+      case ConnectionFailureKind.VPN_PERMISSION: return '重新连接';
+      default: return '查看诊断';
     }
-    if (/无法确认当前订阅的连接目标|节点服务器无法连接|没有可用出口|不具备外网出口|节点不可达/.test(reason)) {
-      return '更换节点';
-    }
-    if (/应用分流设置需要确认|应用分流模式未知/.test(reason)) { return '检查应用分流'; }
-    if (/需在弹框中允许 VPN 授权|授权弹窗未完成/.test(reason)) { return '重新连接'; }
-    return '查看诊断';
   }
 
   private runFailureAction(): void {

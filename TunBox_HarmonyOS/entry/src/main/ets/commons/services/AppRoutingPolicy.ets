@@ -180,6 +180,11 @@ export class AppRoutingPolicy {
     return result;
   }
 
+  static sameRuntime(a: AppRoutingRuntime, b: AppRoutingRuntime): boolean {
+    return a.mode === b.mode && a.packages.length === b.packages.length
+      && a.packages.every((name: string): boolean => b.packages.includes(name));
+  }
+
   /** Want 使用 JSON 单名单，禁止 CSV 分割把一个非法包名变成多个合法应用。 */
   static fromTransport(mode: string, packagesJson: string, needsReview: boolean): AppRoutingRuntime {
     if (typeof packagesJson !== 'string' || packagesJson.length === 0) {

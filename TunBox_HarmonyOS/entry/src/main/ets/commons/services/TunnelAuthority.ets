@@ -173,6 +173,8 @@ export class TunnelAuthorityState {
   /** 当前已连接会话的出口名称，未确认时为空。 */
   nodeName: string = '';
   proxyChainEntry: string = '';
+  appRoutingMode: string = '';
+  appRoutingPackagesJson: string = '';
   /** 已确认会话的开始时间，0 表示没有可用的时间。 */
   startedAt: number = 0;
   /** 判定原因，便于日志与排障 */

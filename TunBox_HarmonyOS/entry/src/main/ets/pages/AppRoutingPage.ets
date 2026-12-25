@@ -4,7 +4,9 @@ import { Ui } from '../theme/UiTokens';
 import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
 import { TopNavBar } from '../components/TopNavBar';
 import { AppSettings } from '../commons/models/AppSettings';
-import { AppRoutingCustomApp, AppRoutingEntry, AppRoutingPolicy } from '../commons/services/AppRoutingPolicy';
+import { AppRoutingCustomApp, AppRoutingEntry, AppRoutingPolicy, AppRoutingRuntime } from '../commons/services/AppRoutingPolicy';
+import { ConnEvent, ConnEventKind, ConnectionEvents } from '../commons/services/ConnectionEvents';
+import { isBusyState } from '../commons/services/connection/ConnState';
 import { SettingsService } from '../commons/services/SettingsService';
 import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 
@@ -393,6 +395,14 @@ struct AppRoutingPage {
   @State ready: boolean = false;
   @State dirty: boolean = false;
   @State resultText: string = '';
+  @State private savedRouting: AppRoutingRuntime | null = null;
+  @State private liveRouting: AppRoutingRuntime | null = null;
+  @State private vpnConnected: boolean = false;
+  @State private checkingVpn: boolean = true;
+  @State private vpnTransition: boolean = false;
+  @State private applying: boolean = false;
+  private liveRevision: number = 0;
+  private connectionSubscription: number = -1;
   /** 批量删除：先勾选草稿，统一确认后移除；保存前不改当前 VPN。 */
   @State batchMode: boolean = false;
   @State pendingDeletes: string[] = [];
@@ -405,7 +415,95 @@ struct AppRoutingPage {
   });
 
   aboutToAppear(): void { this.load(); }
-  aboutToDisappear(): void { this.saveDialog?.close(); }
+
+  onPageShow(): void {
+    if (this.connectionSubscription < 0) {
+      this.connectionSubscription = ConnectionEvents.subscribe((event: ConnEvent): void => {
+        if (event.kind === ConnEventKind.STATE || event.kind === ConnEventKind.EXIT) { this.refreshLive(); }
+      });
+    }
+    this.refreshLive();
+  }
+
+  onPageHide(): void {
+    this.liveRevision++;
+    if (this.connectionSubscription >= 0) {
+      ConnectionEvents.unsubscribe(this.connectionSubscription);
+      this.connectionSubscription = -1;
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.onPageHide();
+    this.saveDialog?.close();
+  }
+
+  private async refreshLive(): Promise<void> {
+    if (!this.ready) { return; }
+    const revision = ++this.liveRevision;
+    this.vpnTransition = isBusyState(this.orchestrator.state) || this.orchestrator.isRestarting();
+    const authority = await this.orchestrator.authorityState();
+    if (revision !== this.liveRevision) { return; }
+    this.vpnConnected = authority.connected;
+    this.vpnTransition = isBusyState(this.orchestrator.state) || this.orchestrator.isRestarting();
+    this.checkingVpn = false;
+    this.liveRouting = null;
+    if (!authority.connected || authority.appRoutingMode.length === 0) { return; }
+    try {
+      this.liveRouting = AppRoutingPolicy.fromTransport(authority.appRoutingMode, authority.appRoutingPackagesJson, false);
+      if (this.savedRoutingApplied()) { this.resultText = ''; }
+    } catch (_error) { /* 旧会话或无效快照留作待确认。 */ }
+  }
+
+  private refreshSavedRouting(): void {
+    try {
+      this.savedRouting = AppRoutingPolicy.runtime(this.mode, this.included, this.excluded, this.needsReview);
+    } catch (_error) { this.savedRouting = null; }
+  }
+
+  private savedRoutingApplied(): boolean {
+    const saved = this.savedRouting;
+    const live = this.liveRouting;
+    return this.vpnConnected && saved !== null && live !== null && AppRoutingPolicy.sameRuntime(saved, live);
+  }
+
+  private vpnRoutingStatus(): string {
+    if (this.applying) { return '正在应用已保存的分流…'; }
+    if (this.checkingVpn || this.vpnTransition) { return '正在确认 VPN 分流状态…'; }
+    if (this.savedRouting === null) { return '请先确认并保存分流设置'; }
+    if (!this.vpnConnected) { return '已保存 · 下次连接生效'; }
+    const live = this.liveRouting;
+    if (live === null) { return '已保存 · 当前连接的分流待确认'; }
+    const count = live.packages.length;
+    const current = live.mode === 'include' ? count + ' 个应用进 VPN'
+      : live.mode === 'exclude' && count > 0 ? count + ' 个应用绕过 VPN' : '全部应用进 VPN';
+    return (this.savedRoutingApplied() ? '已生效' : '已保存 · 待生效') + ' · 当前 VPN：' + current;
+  }
+
+  private async applySaved(connectIfOffline: boolean): Promise<void> {
+    this.applying = true;
+    this.resultText = '';
+    try {
+      const applied = await this.orchestrator.applySavedAppRouting(connectIfOffline);
+      if (!applied && (connectIfOffline || this.vpnConnected)) {
+        this.resultText = '配置已保存，本次未能应用，可重试。';
+      }
+    } catch (e) {
+      this.resultText = '配置已保存，连接失败。可重试，或返回首页查看原因。';
+    } finally {
+      this.applying = false;
+      await this.refreshLive();
+    }
+  }
+
+  private async retryApply(): Promise<void> {
+    if (this.busy || this.dirty || this.savedRouting === null || this.vpnTransition || this.savedRoutingApplied()) {
+      return;
+    }
+    this.busy = true;
+    try { await this.applySaved(true); }
+    finally { this.busy = false; }
+  }
 
   private async load(): Promise<void> {
     this.busy = true;
@@ -423,8 +521,10 @@ struct AppRoutingPage {
       this.needsReview = settings.appRoutingNeedsReview;
       this.openSelectedView();
       this.original = this.fingerprint();
+      this.refreshSavedRouting();
       this.ready = true;
       this.rebuild();
+      await this.refreshLive();
     } catch (e) {
       this.resultText = '读取应用分流失败';
     } finally { this.busy = false; }
@@ -667,21 +767,16 @@ struct AppRoutingPage {
         current.appRoutingRemovedPresets = this.removedPresets.slice();
       });
       await SettingsService.flushNow();
+      this.needsReview = false;
       this.query = '';
       this.openSelectedView();
       this.original = this.fingerprint();
+      this.refreshSavedRouting();
       this.rebuild();
-      this.resultText = '已保存，下次连接生效。';
-      if (applyNow) {
-        this.resultText = '已保存，正在重连 VPN…';
-        try {
-          const restarted = await this.orchestrator.restartIfConnected('appRoutingChanged');
-          this.resultText = restarted ? 'VPN 已重连，应用分流已生效。' : '已保存，未完成重连，下次连接生效。';
-        } catch (e) {
-          this.resultText = '配置已保存，重连失败。请到首页查看连接状态。';
-        }
-      }
-      this.toast(this.resultText);
+      this.resultText = '';
+      await this.refreshLive();
+      if (applyNow && !this.savedRoutingApplied()) { await this.applySaved(false); }
+      this.toast('分流设置已保存');
     } catch (e) { this.toast('保存未完成，请重试'); }
     finally { this.busy = false; }
   }
@@ -745,6 +840,22 @@ struct AppRoutingPage {
       })
   }
 
+  private routeLabel(mode: string, selected: boolean): string {
+    return (mode === 'include' && !selected) || (mode === 'exclude' && selected) ? '绕过 VPN' : '进 VPN';
+  }
+
+  private rowRoutingText(row: RoutingRow): string {
+    if (this.needsReview) { return '分流待确认'; }
+    const draft = this.routeLabel(this.mode, row.selected);
+    const live = this.liveRouting;
+    if (!this.vpnTransition && live !== null && this.vpnConnected) {
+      const applied = this.routeLabel(live.mode, live.packages.includes(row.bundleName));
+      if (applied === draft) { return applied; }
+      return '当前' + applied + ' · ' + (this.dirty ? '草稿' : '待生效') + draft;
+    }
+    return (this.dirty ? '草稿 · ' : '设置 · ') + draft;
+  }
+
   @Builder
   AppRow(row: RoutingRow) {
     Row({ space: 6 }) {
@@ -760,8 +871,8 @@ struct AppRoutingPage {
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
             Text(row.bundleName).fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision))
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-            Text(row.source).fontSize(10).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+            Text(this.rowRoutingText(row)).fontSize(11).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           if (this.batchMode || this.mode !== 'all') {
             Stack({ alignContent: Alignment.Center }) {
@@ -777,12 +888,12 @@ struct AppRoutingPage {
           }
         }.width('100%')
       }
-      .layoutWeight(1).height(65).padding({ left: 10, right: 4 })
+      .layoutWeight(1).constraintSize({ minHeight: 70 }).padding({ left: 10, right: 4, top: 5, bottom: 5 })
       .backgroundColor(Color.Transparent)
       .enabled(!this.busy)
       .accessibilityText(row.label)
-      .accessibilityDescription(this.mode === 'all' && !this.batchMode ? '切换分流模式后可勾选'
-        : (this.batchMode ? this.pendingDeletes.includes(row.bundleName) : row.selected) ? '已勾选' : '未勾选')
+      .accessibilityDescription(this.batchMode ? (this.pendingDeletes.includes(row.bundleName) ? '已勾选' : '未勾选')
+        : this.rowRoutingText(row) + '，' + row.source)
       .onClick(() => this.onRowTap(row.bundleName))
 
       if (!this.batchMode) {
@@ -850,6 +961,15 @@ struct AppRoutingPage {
               this.ModeChip('exclude', '所选直连')
               this.ModeChip('include', '所选进 VPN')
             }.width('100%').padding(4).borderRadius(12).backgroundColor(TunBoxColors.controlTrackSoft(this.themeRevision))
+            Row({ space: 8 }) {
+              Text(this.vpnRoutingStatus()).layoutWeight(1).fontSize(12)
+                .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
+              if (this.savedRouting !== null && !this.savedRoutingApplied() && !this.batchMode) {
+                Button(this.vpnConnected || this.resultText.length > 0 ? '重试应用' : '连接并应用').fontSize(12).height(36)
+                  .enabled(!this.busy && !this.dirty && !this.checkingVpn && !this.vpnTransition)
+                  .onClick((): void => { this.retryApply(); })
+              }
+            }.width('100%')
             Text('绕过 VPN 的流量不会出现在实时日志中。').width('100%').fontSize(12)
               .fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
             Column({ space: 7 }) {

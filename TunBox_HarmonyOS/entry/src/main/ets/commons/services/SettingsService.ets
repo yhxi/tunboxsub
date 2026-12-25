@@ -54,6 +54,9 @@ export class ConnectionSnapshot {
   proxyChainEntryProfileId: string = '';
   proxyChainExitProfileId: string = '';
   proxyMode: string = '';
+  /** 仅在连接提交成功后记录，空值兼容旧会话。 */
+  appRoutingMode: string = '';
+  appRoutingPackagesJson: string = '';
   /**
    * 持久化连接相位：connecting | connected | disconnecting | disconnected | failed。
    * Extension 只把 desiredConnected=true 且 generation 匹配的 connecting/connected
@@ -702,6 +705,22 @@ export class SettingsService {
     return task;
   }
 
+  /** 同代提交与状态读取在本进程的同一写入队列中执行。 */
+  static commitSnapshotIfCurrent(snap: ConnectionSnapshot): Promise<boolean> {
+    const task = SettingsService.snapshotWrites.then(async (): Promise<boolean> => {
+      const previous = await SettingsService.loadSnapshot();
+      if (previous.sessionGeneration !== snap.sessionGeneration) { return false; }
+      if (snap.desiredConnected && snap.appRoutingMode.length === 0) {
+        snap.appRoutingMode = previous.appRoutingMode;
+        snap.appRoutingPackagesJson = previous.appRoutingPackagesJson;
+      }
+      await SettingsService.writeSnapshot(snap);
+      return true;
+    });
+    SettingsService.snapshotWrites = task.then((): void => {}, (): void => {});
+    return task;
+  }
+
   private static async writeSnapshot(snap: ConnectionSnapshot): Promise<void> {
     const shared = SettingsService.snapshotStore;
     if (shared !== null) {
@@ -741,6 +760,8 @@ export class SettingsService {
       snap.proxyChainEntryProfileId = typeof j.proxyChainEntryProfileId === 'string' ? j.proxyChainEntryProfileId : '';
       snap.proxyChainExitProfileId = typeof j.proxyChainExitProfileId === 'string' ? j.proxyChainExitProfileId : '';
       snap.proxyMode = typeof j.proxyMode === 'string' ? j.proxyMode : '';
+      snap.appRoutingMode = typeof j.appRoutingMode === 'string' ? j.appRoutingMode : '';
+      snap.appRoutingPackagesJson = typeof j.appRoutingPackagesJson === 'string' ? j.appRoutingPackagesJson : '';
       // 兼容旧快照：没有 phase 时由 desiredConnected 推导等价相位。
       snap.phase = typeof j.phase === 'string' && j.phase.length > 0
         ? j.phase : (snap.desiredConnected ? 'connected' : 'disconnected');

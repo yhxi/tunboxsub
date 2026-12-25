@@ -50,7 +50,7 @@ import {
   SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, testConfigFileName
 } from './RuntimeFilePolicy';
 import { chmodPrivate, ensurePrivateDir, privateFs, removeTestConfigs } from './PrivateFileStore';
-import { ConnState } from './connection/ConnState';
+import { ConnectionFailureKind, ConnState, isBusyState } from './connection/ConnState';
 import { ConnectionStateMachine } from './connection/ConnectionStateMachine';
 import { ConnectionAttempt, ConnectionAttemptClock } from './connection/ConnectionAttempt';
 import {
@@ -430,6 +430,24 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   publicIp: string = '';
   startedAt: number = 0;
   lastError: string = '';
+  lastFailureKind: ConnectionFailureKind = ConnectionFailureKind.DIAGNOSTIC;
+
+  private setFailure(detail: string, kind: ConnectionFailureKind = ConnectionFailureKind.DIAGNOSTIC): void {
+    this.lastError = detail;
+    this.lastFailureKind = kind;
+  }
+
+  /** Older Extension failure files only supply text. Decode their known hints at this boundary. */
+  private startupFailureKind(detail: string): ConnectionFailureKind {
+    if (/需在弹框中允许 VPN 授权|授权弹窗未完成/.test(detail)) { return ConnectionFailureKind.VPN_PERMISSION; }
+    if (/内核拒绝了订阅|内核拒绝了配置文件|订阅节点配置无效|订阅的配置文件无法读取/.test(detail)) {
+      return ConnectionFailureKind.SUBSCRIPTION;
+    }
+    if (/节点服务器无法连接|没有可用出口|不具备外网出口|节点不可达|智能选择没有可用候选节点/.test(detail)) {
+      return ConnectionFailureKind.NODE;
+    }
+    return ConnectionFailureKind.DIAGNOSTIC;
+  }
   api: ClashApiService = new ClashApiService();
   /** 本次连接是否启用 IPv6 入站（连接时探测, 无 IPv6 环境自动绕过） */
   ipv6Active: boolean = false;
@@ -728,11 +746,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** 同代更新快照，不覆盖用户在此期间推进的新 generation。 */
   private async updateSessionSnapshot(generation: number, desiredConnected: boolean,
-    phase: string, nodeName: string, startedAt: number): Promise<boolean> {
-    if (!await this.isCurrentSession(generation, false)) {
-      return false;
-    }
+    phase: string, nodeName: string, startedAt: number, appRouting: AppRoutingRuntime | null = null): Promise<boolean> {
     const snap = new ConnectionSnapshot();
+    if (desiredConnected && phase === 'connected' && appRouting !== null) {
+      snap.appRoutingMode = appRouting.mode;
+      snap.appRoutingPackagesJson = JSON.stringify(appRouting.packages);
+    }
     snap.desiredConnected = desiredConnected;
     snap.phase = phase;
     snap.sessionGeneration = generation;
@@ -748,8 +767,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       snap.proxyChainExitProfileId = this.appliedProxyChainExitProfileId;
       snap.proxyMode = this.runtimeProxyMode;
     }
-    await SettingsService.saveSnapshot(snap);
-    return true;
+    return SettingsService.commitSnapshotIfCurrent(snap);
   }
 
   /**
@@ -931,6 +949,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const liveName = this.isRuleSessionCurrent(seq, snapshot.sessionGeneration) ? this.lastNodeName : '';
       state.nodeName = liveName || snapshot.nodeName || '';
       state.startedAt = snapshot.startedAt;
+      if (snapshot.phase === 'connected') {
+        state.appRoutingMode = snapshot.appRoutingMode;
+        state.appRoutingPackagesJson = snapshot.appRoutingPackagesJson;
+      }
       if (state.nodeName.length > 0 && state.nodeName === snapshot.proxyChainExit && snapshot.proxyMode !== 'direct') {
         state.proxyChainEntry = snapshot.proxyChainEntry;
       }
@@ -1155,6 +1177,34 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   async restartIfConnected(reason: string, modeOverride: string = ''): Promise<boolean> {
     const subs: SubscriptionService = this.lastSubs !== null ? this.lastSubs : SubscriptionService.instance();
     return this.restartWithSelection(null, subs, reason, modeOverride);
+  }
+
+  /** Only the explicit retry button may start a disconnected VPN. */
+  async applySavedAppRouting(connectIfOffline: boolean): Promise<boolean> {
+    if (isBusyState(this.state) || this.restarting) { return false; }
+    const seq = this.connectSeq;
+    const authority = await this.authorityState();
+    if (seq !== this.connectSeq || isBusyState(this.state) || this.restarting) { return false; }
+    if (authority.connected || this.state === ConnState.CONNECTED) {
+      return this.restartIfConnected('appRoutingChanged');
+    }
+    if (!connectIfOffline || this.context === null) { return false; }
+
+    const subs = SubscriptionService.instance();
+    await subs.initForConnection(this.context);
+    const profileId = ProfileRepository.currentId();
+    const node = await subs.resolveConnectionTarget();
+    const currentState = this.state as ConnState;
+    if (seq !== this.connectSeq || profileId !== ProfileRepository.currentId()
+      || isBusyState(currentState) || this.restarting || currentState === ConnState.CONNECTED) {
+      return false;
+    }
+    if (node === null) {
+      this.setFailure('暂无可用节点，请添加或刷新订阅。', ConnectionFailureKind.SUBSCRIPTION);
+      this.notify();
+      return false;
+    }
+    return this.connect(node, subs);
   }
 
   /** Latest request wins; a user stop or profile change invalidates every awaiting restart. */
@@ -2046,6 +2096,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private async runHealthSelfCheckAndRepair(reason: string): Promise<boolean> {
     const seq = this.connectSeq;
     const primaryError = this.lastError;
+    const primaryFailureKind = this.lastFailureKind;
     if (this.healthRunning) {
       AppLogger.info(TAG, `[health] already running; skip (${reason})`);
       return this.state === ConnState.CONNECTED;
@@ -2111,7 +2162,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         ? `链路自检未通过（${summary2.firstFailLabel}：${summary2.firstFailDetail}）`
         : '链路自检未通过（存在无法判定项），已停止自动重试';
       // 诊断是补充证据，不能用心跳/下游失败覆盖最早的配置、授权或启动错误。
-      this.lastError = primaryError.length > 0 ? primaryError : diagnosticError;
+      this.setFailure(primaryError.length > 0 ? primaryError : diagnosticError, primaryFailureKind);
       AppLogger.warn(TAG, `[health] diagnostic: ${diagnosticError}; primary=${primaryError}`);
       AppLogger.warn(TAG, `[health] still broken after repair: ${this.lastError}`);
       return false;
@@ -2252,7 +2303,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 无需先跑 DNS/出口等依赖已退出内核的探针，也不以健康检查开关控制自愈。
       this.automaticRecoveryActive = true;
       this.setState(ConnState.RECOVERING);
-      this.lastError = '代理进程无响应，正在自动恢复';
+      this.setFailure('代理进程无响应，正在自动恢复');
       this.notify();
       await this.reconnectManager().requestAsync(ReconnectReason.CORE_KILLED_BY_SYSTEM);
     } catch (e) {
@@ -4315,17 +4366,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 策略拒绝不是网络故障：在任何状态变化/拆隧道/修复与故障切换前退出。
     let settings: AppSettings;
     let appRouting: AppRoutingRuntime;
+    let failureKind = ConnectionFailureKind.DIAGNOSTIC;
     try {
       settings = await SettingsService.load();
       if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
       if (modeOverride === 'rule' || modeOverride === 'global' || modeOverride === 'direct') {
         settings.proxyMode = modeOverride;
       }
+      failureKind = ConnectionFailureKind.APP_ROUTING;
       appRouting = AppRoutingPolicy.runtime(settings.appRoutingMode, settings.includedApps,
         settings.excludedApps, settings.appRoutingNeedsReview);
     } catch (e) {
       if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
-      this.lastError = AppLogger.errText(e);
+      this.setFailure(AppLogger.errText(e), failureKind);
       this.notify();
       return false;
     }
@@ -4376,7 +4429,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         || seq !== this.connectSeq || this.disconnectRequested) { return false; }
       if (subs.nodes.length === 0 && !subs.hasUsableProfile()) {
         this.setState(ConnState.DISCONNECTED);
-        this.lastError = '没有可用节点：请先到主页「订阅」里添加订阅并点击刷新，等节点列表出现后再连接';
+        this.setFailure('没有可用节点：请先到主页「订阅」里添加订阅并点击刷新，等节点列表出现后再连接',
+          ConnectionFailureKind.SUBSCRIPTION);
         this.notify();
         AppLogger.warn(TAG, 'connect refused: zero nodes available '
           + '(subscription empty or never fetched); VPN extension NOT launched');
@@ -4387,7 +4441,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const stateBeforeConnect: ConnState = this.state;
     AppProxyRoute.clear();
     this.setState(ConnState.CONNECTING);
-    this.lastError = '';
+    this.setFailure('');
     this.lastSubs = subs;
     this.lastNodeName = node.name;
     this.notify();
@@ -5231,7 +5285,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 连接快照升格为 connected：同代写入。期间若用户已推进新代次（又点了
       // 断开或连接）则放弃写入 —— 绝不用旧结果覆盖更新的用户意图。
       const committed = await this.updateSessionSnapshot(intentGeneration, true, 'connected',
-        finalNodeName, this.startedAt);
+        finalNodeName, this.startedAt, appRouting);
       if (!committed) {
         AppLogger.warn(TAG, 'session generation moved on during connect; snapshot not overwritten');
       } else if (this.isRuleSessionCurrent(seq, intentGeneration)) {
@@ -5297,7 +5351,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
       this.api.resetTrafficBaseline();
       this.api.setEndpoint(this.apiPort, '');
-      this.lastError = errorMessage;
+      this.setFailure(errorMessage, this.startupFailureKind(errorMessage));
       this.notify();
       AppLogger.error(TAG, `connect failed: ${errorMessage}`);
       // 集成点③：连接失败 → 累加节点连续失败统计（复用 NodeSortPersistence 记录结构）
@@ -5422,13 +5476,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       await this.disconnectInternal(0, false, confirmStop);
     } catch (error) {
       this.stopUnconfirmed = true;
-      this.lastError = AppLogger.errText(error);
+      this.setFailure(AppLogger.errText(error));
       this.disconnectRequested = false;
       this.setState(ConnState.ERROR);
       this.notify();
       throw new Error(this.lastError);
     }
-    if (this.stopUnconfirmed) { this.lastError = ''; }
+    if (this.stopUnconfirmed) { this.setFailure(''); }
     this.stopUnconfirmed = false;
     if (!this.inRepairConnect && !this.restarting) {
       await TunBoxNotifier.cancel();
