@@ -5,7 +5,8 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
-import { matchesRouteLogBundle, RouteLogRecord } from '../commons/services/RouteLogRecord';
+import { matchRouteLogApp, routeLogDomainHint, routeLogHintForBundle, routeLogSearchMatches,
+  RouteLogAppMatch, RouteLogRecord } from '../commons/services/RouteLogRecord';
 import { ActiveRuleInspector } from '../commons/services/ActiveRuleInspector';
 import { SiteRoutingPolicy } from '../commons/services/SiteRoutingPolicy';
 import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
@@ -24,6 +25,9 @@ struct RouteLogsPage {
   @State private selectedApp: string = '';
   @State private targetBundle: string = '';
   @State private targetLabel: string = '';
+  @State private targetBypassedAtOpen: boolean = false;
+  @State private relatedOnly: boolean = false;
+  @State private interruptions: number = 0;
   @State private apps: string[] = [];
   @State private count: number = 0;
   @State private hasRecords: boolean = false;
@@ -42,6 +46,10 @@ struct RouteLogsPage {
     const params = this.getUIContext().getRouter().getParams() as Record<string, string> | undefined;
     this.targetBundle = params?.appBundle ?? '';
     this.targetLabel = params?.appLabel || this.targetBundle;
+    this.targetBypassedAtOpen = params?.appVpnRoute === 'bypass';
+    this.relatedOnly = this.targetBundle.length > 0 && !this.targetBypassedAtOpen
+      && (routeLogHintForBundle(this.targetBundle) !== undefined || this.capture.snapshot(true).some(
+        (row: RouteLogRecord): boolean => matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.PACKAGE));
   }
 
   onPageShow(): void {
@@ -69,12 +77,12 @@ struct RouteLogsPage {
   private refresh(): void {
     const rows = this.capture.snapshot(this.allCaptures);
     const apps = Array.from(new Set(rows.map((row: RouteLogRecord): string => row.app)
-      .filter((app: string): boolean => app.length > 0))).sort();
+      .concat([this.selectedApp]).filter((app: string): boolean => app.length > 0))).sort();
     if (this.apps.join('\n') !== apps.join('\n')) { this.apps = apps; }
-    if (this.selectedApp.length > 0 && !apps.includes(this.selectedApp)) { this.selectedApp = ''; }
     const filtered = this.filteredRows(rows);
     this.results.replace(filtered);
-    this.count = filtered.length;
+    this.count = filtered.filter((row: RouteLogRecord): boolean => !row.interrupted).length;
+    this.interruptions = rows.filter((row: RouteLogRecord): boolean => row.interrupted).length;
     this.hasRecords = this.capture.hasRows();
     this.omitted = this.capture.omittedCount(this.allCaptures);
     this.recording = this.capture.enabled();
@@ -84,19 +92,23 @@ struct RouteLogsPage {
 
   private filteredRows(rows: RouteLogRecord[]): RouteLogRecord[] {
     const key = this.keyword.trim().toLowerCase();
-    const filtered = rows.filter((row: RouteLogRecord): boolean =>
-      row.interrupted || (this.targetBundle.length > 0
-        ? matchesRouteLogBundle(row.app, this.targetBundle)
-        : this.selectedApp.length === 0 || this.selectedApp === row.app)
+    const related = this.targetBundle.length > 0 && this.relatedOnly;
+    const unfiltered = !related && this.selectedApp.length === 0 && this.routeFilter.length === 0 && key.length === 0;
+    const filtered = rows.filter((row: RouteLogRecord): boolean => {
+      if (row.interrupted) { return unfiltered; }
+      if (related && matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.NONE) { return false; }
+      return (this.selectedApp.length === 0 || this.selectedApp === row.app)
         && (this.routeFilter.length === 0 || this.routeFilter === this.routeKind(row))
-        && row.destination.toLowerCase().includes(key));
+        && routeLogSearchMatches(row, key, this.targetBundle, this.targetLabel);
+    });
     return this.newestFirst ? filtered : filtered.reverse();
   }
 
   private async exportLogs(raw: boolean = false): Promise<void> {
     if (this.exporting) { return; }
     const rows = this.filteredRows(this.capture.snapshot(this.allCaptures));
-    if (rows.length === 0) {
+    const count = rows.filter((row: RouteLogRecord): boolean => !row.interrupted).length;
+    if (count === 0) {
       promptAction.showToast({ message: '当前筛选没有可导出的记录' });
       return;
     }
@@ -139,7 +151,7 @@ struct RouteLogsPage {
       } finally {
         await fs.close(file);
       }
-      promptAction.showToast({ message: `已导出 ${rows.length} 条日志` });
+      promptAction.showToast({ message: `已导出 ${count} 条连接日志` });
     } catch (_error) {
       promptAction.showToast({ message: '日志导出失败，请重试' });
     } finally {
@@ -164,7 +176,7 @@ struct RouteLogsPage {
     if (this.phase === 'waiting') { return '等待 VPN 连接'; }
     if (this.phase === 'paused') { return 'VPN 已断开，日志已暂停'; }
     if (this.phase === 'retrying') {
-      if (this.logFailure === 'controller') { return '内核暂未响应，正在重试…'; }
+      if (this.logFailure === 'controller') { return '日志接口暂不可用，正在重试…'; }
       if (this.logFailure === 'handshake') { return '日志连接未建立，正在重试…'; }
       return '采集中断，正在重连…';
     }
@@ -318,6 +330,44 @@ struct RouteLogsPage {
       })
   }
 
+  private sourceText(row: RouteLogRecord): string {
+    if (row.app.length > 0) {
+      return matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.PACKAGE
+        ? this.targetLabel + ' · 包名匹配' : row.app;
+    }
+    const hint = routeLogDomainHint(row.destination);
+    if (hint !== undefined) { return hint.label + ' · 域名关联'; }
+    return this.targetBundle.length > 0 ? '来源未识别' : '';
+  }
+
+  private rowMeta(row: RouteLogRecord): string {
+    const source = this.sourceText(row);
+    return this.timeLabel(row.receivedAt) + ' · ' + row.network + (source.length > 0 ? ' · ' + source : '');
+  }
+
+  private emptyLogText(): string {
+    if (this.targetBundle.length > 0 && this.relatedOnly) {
+      return '暂无可关联的连接。可以切换到「全部连接」按域名查找。';
+    }
+    if (this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0) {
+      return '没有符合筛选条件的连接';
+    }
+    return this.recording ? '暂无经过 TunboxSub 的新连接' : this.allCaptures ? '暂无日志记录' : '本次没有记录';
+  }
+
+  @Builder
+  AppScopeButton(title: string, related: boolean) {
+    Button(title, { type: ButtonType.Normal }).height(34).fontSize(12)
+      .fontColor(this.relatedOnly === related ? TunBoxColors.textOnPrimaryFor(this.themeRevision)
+        : TunBoxTextColors.secondaryFor(this.themeRevision))
+      .backgroundColor(this.relatedOnly === related ? TunBoxColors.primaryFor(this.themeRevision)
+        : TunBoxColors.surfaceCard(this.themeRevision))
+      .accessibilityText(this.relatedOnly === related ? title + '，已选中' : title)
+      .onClick((): void => {
+        if (this.relatedOnly !== related) { this.relatedOnly = related; this.refresh(); }
+      })
+  }
+
   @Builder
   LogRow(row: RouteLogRecord) {
     Column({ space: 5 }) {
@@ -331,7 +381,7 @@ struct RouteLogsPage {
       }.width('100%').alignItems(VerticalAlign.Center)
       Text(row.route === 'GLOBAL' ? '节点未确认' : row.route)
         .fontSize(12).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).width('100%')
-      Text(`${this.timeLabel(row.receivedAt)} · ${row.network}${row.app.length > 0 ? ' · ' + row.app : ''}`)
+      Text(this.rowMeta(row))
         .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
       if (row.rule.length > 0) {
         Text(row.rule).fontSize(11)
@@ -345,17 +395,29 @@ struct RouteLogsPage {
 
   @Builder
   LogFeed() {
-    TextInput({ text: this.keyword, placeholder: '筛选域名或 IP' })
+    if (this.targetBundle.length > 0) {
+      Text(this.targetLabel).fontSize(14).fontWeight(FontWeight.Medium).width('100%')
+        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      if (this.targetBypassedAtOpen) {
+        Text('打开日志时，该应用绕过 VPN。下方记录可能来自其他应用或较早的连接。')
+          .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      }
+      Row({ space: 7 }) {
+        this.AppScopeButton('相关连接', true)
+        this.AppScopeButton('全部连接', false)
+      }.width('100%')
+      Text(this.relatedOnly
+        ? '优先按包名匹配，已知服务域名会标记「域名关联」。'
+        : '当前查看所有应用的连接，可按域名或包名查找。')
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+    }
+    TextInput({ text: this.keyword, placeholder: '搜索域名、IP 或应用' })
       .height(40).width('100%').fontSize(13)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
       .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       .onChange((value: string): void => { this.keyword = value; this.refresh(); })
     Row() {
-      if (this.targetBundle.length > 0) {
-        Button(this.targetLabel + ' · 清除筛选').fontSize(12).height(32)
-          .accessibilityText('清除 ' + this.targetLabel + ' 的应用筛选')
-          .onClick((): void => { this.targetBundle = ''; this.refresh(); })
-      } else if (this.apps.length > 0) {
+      if (this.targetBundle.length === 0 && this.apps.length > 0) {
         Select(this.appOptions())
           .selected(this.selectedApp.length === 0 ? 0 : this.apps.indexOf(this.selectedApp) + 1)
           .value(this.selectedApp || '全部应用')
@@ -374,6 +436,10 @@ struct RouteLogsPage {
         .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
     }.width('100%')
 
+    if (this.interruptions > 0) {
+      Text('本范围内有 ' + this.interruptions + ' 次采集中断，部分连接可能缺失。')
+        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+    }
     if (this.count > 0) {
       List({ space: 6 }) {
         LazyForEach(this.results, (row: RouteLogRecord) => {
@@ -389,13 +455,7 @@ struct RouteLogsPage {
         }, (row: RouteLogRecord): string => `${row.id}|${row.route}`)
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
     } else {
-      Text(this.targetBundle.length > 0
-        ? (this.recording ? '暂无该应用的记录。请打开应用产生流量；绕过 VPN 的流量不会出现在这里。'
-          : '暂无该应用的记录。启用日志后，打开该应用产生流量。')
-        : this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0
-        ? '没有符合筛选条件的记录'
-        : this.recording ? '暂无经过 TunboxSub 的新连接'
-          : this.allCaptures ? '暂无日志记录' : '本次没有记录')
+      Text(this.emptyLogText())
         .width('100%').textAlign(TextAlign.Center).padding({ top: 30 }).fontSize(13)
         .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
     }
@@ -432,7 +492,7 @@ struct RouteLogsPage {
               .layoutWeight(1).fontSize(11)
               .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             if (this.phase === 'retrying') {
-              Button('立即重连').fontSize(11).height(30).onClick((): void => this.capture.refresh())
+              Button('重试日志').fontSize(11).height(30).onClick((): void => this.capture.refresh())
             }
           }.width('100%')
 

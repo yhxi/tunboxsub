@@ -26,6 +26,7 @@ export class RouteLogCapture {
   private requested: boolean = false;
   private opening: boolean = false;
   private waitingForTunnel: boolean = false;
+  private recheckAfterOpen: boolean = false;
   private generation: number = 0;
   private eventToken: number = -1;
   private globalTimer: number = -1;
@@ -123,11 +124,15 @@ export class RouteLogCapture {
     this.updateCountdown();
     this.retryCount = 0;
     this.eventToken = ConnectionEvents.subscribe((event: ConnEvent): void => {
+      const connected = event.kind === ConnEventKind.STATE && event.state === ConnState.CONNECTED;
+      if (event.kind === ConnEventKind.EXIT || connected) {
+        // The committed session can arrive while open() is still reading the previous snapshot.
+        if (this.opening) { this.recheckAfterOpen = true; }
+        else if (connected || this.waitingForTunnel) { this.refresh(); }
+        return;
+      }
       if (event.kind === ConnEventKind.TRAFFIC && this.waitingForTunnel) { this.refresh(); }
-      if (event.kind !== ConnEventKind.STATE) { return; }
-      if (event.state === ConnState.CONNECTED) {
-        this.refresh();
-      } else {
+      if (event.kind === ConnEventKind.STATE) {
         this.markInterrupted();
         this.closeStream();
         this.retryCount = 0;
@@ -192,7 +197,10 @@ export class RouteLogCapture {
     }).finally((): void => {
       if (this.generation === generation) {
         this.opening = false;
-        this.emit();
+        const recheck = this.recheckAfterOpen && this.waitingForTunnel;
+        this.recheckAfterOpen = false;
+        if (recheck) { this.refresh(); }
+        else { this.emit(); }
       }
     });
   }
@@ -269,6 +277,7 @@ export class RouteLogCapture {
   private closeStream(): void {
     ++this.generation;
     this.opening = false;
+    this.recheckAfterOpen = false;
     this.openedAt = 0;
     this.api = null;
     this.clearRetry();

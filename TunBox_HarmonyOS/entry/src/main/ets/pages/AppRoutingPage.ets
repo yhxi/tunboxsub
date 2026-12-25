@@ -844,6 +844,12 @@ struct AppRoutingPage {
     return (mode === 'include' && !selected) || (mode === 'exclude' && selected) ? '绕过 VPN' : '进 VPN';
   }
 
+  private confirmedVpnRoute(bundle: string): string {
+    const live = this.liveRouting;
+    if (!this.vpnConnected || this.vpnTransition || live === null) { return ''; }
+    return this.routeLabel(live.mode, live.packages.includes(bundle)) === '绕过 VPN' ? 'bypass' : 'tunnel';
+  }
+
   private rowRoutingText(row: RoutingRow): string {
     if (this.needsReview) { return '分流待确认'; }
     const draft = this.routeLabel(this.mode, row.selected);
@@ -902,7 +908,8 @@ struct AppRoutingPage {
           .accessibilityText('查看 ' + row.label + ' 的实时日志').enabled(!this.busy)
           .onClick((): void => {
             this.getUIContext().getRouter().pushUrl({
-              url: 'pages/RouteLogsPage', params: { appBundle: row.bundleName, appLabel: row.label }
+              url: 'pages/RouteLogsPage',
+              params: { appBundle: row.bundleName, appLabel: row.label, appVpnRoute: this.confirmedVpnRoute(row.bundleName) }
             }).catch((): void => { this.toast('无法打开实时日志'); });
           })
         Button('移除').fontSize(11).height(40).padding({ left: 8, right: 8 })
