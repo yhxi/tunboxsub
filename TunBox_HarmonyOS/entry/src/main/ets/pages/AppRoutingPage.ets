@@ -249,7 +249,6 @@ const PRESET_APPS: PresetApp[] = [
   new PresetApp('com.baidu.baiduapp', '百度'),
   new PresetApp('com.tencent.mqq', 'QQ'),
   new PresetApp('com.kuaishou.hmapp', '快手'),
-  new PresetApp('com.tencent.mtthm', 'QQ浏览器'),
   new PresetApp('com.ss.hm.article.news', '今日头条'),
   new PresetApp('com.xingin.xhs_hos', '小红书', false, ['xhs', 'xiaohongshu']),
   new PresetApp('com.tencent.videohm', '腾讯视频'),
@@ -259,7 +258,6 @@ const PRESET_APPS: PresetApp[] = [
   new PresetApp('com.dingtalk.hmos', '钉钉', false, ['dingtalk']),
   new PresetApp('com.bankabc.openharmonyapp.release', '中国农业银行', false, ['农行']),
   new PresetApp('yylx.danmaku.bili', '哔哩哔哩', false, ['B站', 'bilibili']),
-  new PresetApp('com.dragon.read.next', '番茄免费小说', false, ['番茄小说']),
   new PresetApp('com.youku.next', '优酷视频'),
   new PresetApp('cn.wps.mobileoffice.hap', 'WPS移动版'),
   new PresetApp('com.ccb.mobilebank.hm', '中国建设银行', false, ['建行']),
@@ -269,7 +267,6 @@ const PRESET_APPS: PresetApp[] = [
   new PresetApp('com.tmri.app.harmony12123', '交管12123'),
   new PresetApp('com.ximalaya.ting.xmharmony', '喜马拉雅'),
   new PresetApp('com.chinarailway.ticketingHM', '铁路12306'),
-  new PresetApp('com.vip.hosapp', '唯品会'),
   new PresetApp('com.ctrip.harmonynext', '携程旅行', false, ['ctrip']),
   new PresetApp('com.larus.nova.hm', '豆包'),
   new PresetApp('com.alibaba.wireless_hmos', '阿里巴巴', false, ['1688']),
@@ -290,7 +287,6 @@ const PRESET_APPS: PresetApp[] = [
   new PresetApp('com.tongcheng.hmos', '同程旅行'),
   new PresetApp('cn.gov.tax.its.hm', '个人所得税', false, ['个税']),
   new PresetApp('com.luna.hm.music', '汽水音乐'),
-  new PresetApp('com.uc.mobile', 'UC浏览器'),
   new PresetApp('com.aliyun.tongyi4ohos', '千问', false, ['通义千问', '通义', 'Qwen']),
   new PresetApp('com.wuba.life', '58同城'),
   new PresetApp('com.tencent.wework.hmos', '企业微信', false, ['企微', 'WeCom']),
@@ -311,28 +307,32 @@ const PRESET_APPS: PresetApp[] = [
   new PresetApp('com.xs.fm.next', '番茄畅听'),
   new PresetApp('com.fliggy.hmos', '飞猪旅行', false, ['飞猪', 'Fliggy']),
   new PresetApp('com.umetrip.hm.app', '航旅纵横'),
-  new PresetApp('com.mgtv.phone', '芒果TV'),
   new PresetApp('com.tianyancha.skyeye.hm', '天眼查'),
   new PresetApp('com.tencent.hm.news', '腾讯新闻'),
   new PresetApp('com.yumc.kfc.superapp', '肯德基'),
   new PresetApp('cn.damai.hongmeng', '大麦'),
-  new PresetApp('com.bzl.bosszhipin', 'BOSS直聘', false, ['BOSS', 'Boss Zhipin']),
   new PresetApp('com.ss.hm.article.video', '西瓜视频'),
   new PresetApp('com.jd.jrapp.hongmeng', '京东金融'),
   new PresetApp('com.app.xt.retouch', '醒图'),
   new PresetApp('com.wudaokou.hippo_hmos', '盒马', false, ['盒马鲜生']),
-  new PresetApp('com.qimao.novel', '七猫免费小说'),
   new PresetApp('com.meituan.takeaway', '美团外卖'),
   new PresetApp('com.cainiao.cainiao4hmos', '菜鸟', false, ['菜鸟裹裹']),
   new PresetApp('com.zhuanzhuan.hmoszz', '转转'),
   new PresetApp('com.bankcomm.mobshos', '交通银行', false, ['交行']),
   new PresetApp('com.cctv.yangshipin.app.harmonyp', '央视频'),
-  new PresetApp('com.tencent.mapohos', '腾讯地图'),
   new PresetApp('cn.hsa.app.hos', '国家医保服务平台', false, ['国家医保', '医保']),
   new PresetApp('com.tmall.tmall4hmos', '天猫'),
   new PresetApp('com.netease.cloudmusic.hm', '网易云音乐', false, ['网易云', '云音乐', 'NetEase Cloud Music']),
   new PresetApp('com.moji.hmweather', '墨迹天气'),
   new PresetApp('com.sfexpress.mainlandapp', '顺丰速运', false, ['顺丰', 'SF Express']),
+  new PresetApp('com.hexin.hmn.sjcg', '同花顺', false, ['10jqka', 'tonghuashun']),
+  new PresetApp('com.xueqiu.hm', '雪球', false, ['xueqiu']),
+  new PresetApp('com.eastmoney.hmn.berlin', '东方财富', false, ['东财', 'eastmoney']),
+  new PresetApp('com.ss.feishu', '飞书', false, ['feishu']),
+  new PresetApp('com.tencent.docsohos', '腾讯文档'),
+  new PresetApp('com.hellobike.app', '哈啰', false, ['哈啰出行', 'hellobike']),
+  new PresetApp('com.lalamove.huolala.clienthar', '货拉拉', false, ['lalamove']),
+  new PresetApp('com.starbuckschina.mystarbucksmoments', '星巴克', false, ['Starbucks']),
   new PresetApp('com.dewu.hos', '得物', true),
   new PresetApp('com.happyelements.OhosAnimal', '开心消消乐', true),
   new PresetApp('com.tencent.tmgp.pubgmhd.hw', '和平精英', true),
@@ -673,10 +673,13 @@ struct AppRoutingPage {
       this.rebuild();
       this.resultText = '已保存，下次连接生效。';
       if (applyNow) {
+        this.resultText = '已保存，正在重连 VPN…';
         try {
           const restarted = await this.orchestrator.restartIfConnected('appRoutingChanged');
-          this.resultText = restarted ? '已保存并请求重连，请在主页确认连接结果。' : '已保存，下次连接生效。';
-        } catch (e) { this.resultText = '配置已保存，但重连未成功，请回主页手动连接。'; }
+          this.resultText = restarted ? 'VPN 已重连，应用分流已生效。' : '已保存，未完成重连，下次连接生效。';
+        } catch (e) {
+          this.resultText = '配置已保存，重连失败。请到首页查看连接状态。';
+        }
       }
       this.toast(this.resultText);
     } catch (e) { this.toast('保存未完成，请重试'); }
@@ -783,6 +786,14 @@ struct AppRoutingPage {
       .onClick(() => this.onRowTap(row.bundleName))
 
       if (!this.batchMode) {
+        Button('日志').fontSize(11).height(40).padding({ left: 8, right: 8 })
+          .backgroundColor(Color.Transparent).fontColor(TunBoxColors.primaryFor(this.themeRevision))
+          .accessibilityText('查看 ' + row.label + ' 的实时日志').enabled(!this.busy)
+          .onClick((): void => {
+            this.getUIContext().getRouter().pushUrl({
+              url: 'pages/RouteLogsPage', params: { appBundle: row.bundleName, appLabel: row.label }
+            }).catch((): void => { this.toast('无法打开实时日志'); });
+          })
         Button('移除').fontSize(11).height(40).padding({ left: 8, right: 8 })
           .backgroundColor(Color.Transparent).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
           .accessibilityText('移除 ' + row.label).enabled(!this.busy)

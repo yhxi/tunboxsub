@@ -121,6 +121,8 @@ export struct HomePage {
   onDismissUpdate: () => void = () => {};
   @State private pageReady: boolean = false;
   @State private addSubscriptionRequest: number = 0;
+  @State private refreshSubscriptionRequest: number = 0;
+  @State private missingConnectionTarget: boolean = false;
   private bootstrapTask: Promise<void> | null = null;
   private pageMounted: boolean = false;
   private switchingRouteCard: boolean = false;
@@ -314,7 +316,7 @@ export struct HomePage {
       || this.orchestrator.state === ConnState.DISCONNECTING
       || this.orchestrator.state === ConnState.RECOVERING;
     this.syncMiniConnectionState();
-    this.errorMessage = this.orchestrator.lastError;
+    this.errorMessage = this.missingConnectionTarget && !this.isConnected ? '暂无可用节点' : this.orchestrator.lastError;
     this.refreshDisplayNode();
   }
 
@@ -568,7 +570,7 @@ export struct HomePage {
           this.startRequestSeq++;
           this.startFeedback = false;
           this.syncMiniConnectionState();
-          promptAction.showToast({ message: '节点加载超时，请到主页「订阅」里刷新后再连接' });
+          this.missingConnectionTarget = true; this.errorMessage = '暂无可用节点';
         }
       }
     }, 400);
@@ -605,6 +607,7 @@ export struct HomePage {
     this.startFeedback = true;
     this.syncMiniConnectionState();
     this.errorMessage = '';
+    this.missingConnectionTarget = false;
     this.invalidatePublicIpQueries();
     this.publicIp = '';
     this.exitVerifiedAt = 0;
@@ -636,7 +639,8 @@ export struct HomePage {
       if (node === null) {
         await FormStateSync.publish(context, FormStateSync.noNode());
         if (request !== this.startRequestSeq) { return; }
-        promptAction.showToast({ message: '暂无可用节点，请先在主页「订阅」里添加并刷新' });
+        this.missingConnectionTarget = true;
+        this.errorMessage = '暂无可用节点';
         return;
       }
       FormStateSync.publish(context, FormStateSync.connecting(node.name)).catch((error: Error): void => {
@@ -649,7 +653,7 @@ export struct HomePage {
         ok ? FormStateSync.connected(this.orchestrator.currentNodeName() || node.name) : FormStateSync.failed(node.name));
       if (request !== this.startRequestSeq) { return; }
       if (!ok && this.orchestrator.lastError.length > 0) {
-        promptAction.showToast({ message: this.orchestrator.lastError });
+        this.errorMessage = this.orchestrator.lastError;
       }
     } catch (e) {
       if (request !== this.startRequestSeq) { return; }
@@ -765,6 +769,34 @@ export struct HomePage {
       .onClick((): void => { this.changeSelectionMode(mode); })
   }
 
+
+  private failureAction(): string {
+    if (this.isConnected) { return '查看诊断'; }
+    const reason = this.errorMessage;
+    if (/暂无可用节点|没有可用节点|内核拒绝了订阅|内核拒绝了配置文件/.test(reason)) {
+      return this.subs.subscriptions.length > 0 ? '刷新订阅' : '添加订阅';
+    }
+    if (/无法确认当前订阅的连接目标|节点服务器无法连接|没有可用出口|不具备外网出口|节点不可达/.test(reason)) {
+      return '更换节点';
+    }
+    if (/应用分流设置需要确认|应用分流模式未知/.test(reason)) { return '检查应用分流'; }
+    if (/需在弹框中允许 VPN 授权|授权弹窗未完成/.test(reason)) { return '重新连接'; }
+    return '查看诊断';
+  }
+
+  private runFailureAction(): void {
+    switch (this.failureAction()) {
+      case '添加订阅': this.addSubscriptionRequest++; break;
+      case '刷新订阅': this.refreshSubscriptionRequest++; break;
+      case '更换节点': this.onOpenNodes(); break;
+      case '检查应用分流':
+        this.getUIContext().getRouter().pushUrl({ url: 'pages/AppRoutingPage' })
+          .catch((): void => { this.inspectConnection(); });
+        break;
+      case '重新连接': this.startConnectionIfNeeded(); break;
+      default: this.inspectConnection(); break;
+    }
+  }
 
   private async inspectConnection(): Promise<void> {
     this.showDiagnostics = true;
@@ -1146,11 +1178,11 @@ export struct HomePage {
                   .maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 Row({ space: 8 }) {
-                  Button('重试', { type: ButtonType.Normal })
+                  Button(this.failureAction(), { type: ButtonType.Normal })
                     .fontSize(13)
                     .height(36)
                     .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-                    .onClick(() => { this.toggleConnection(); })
+                    .onClick(() => { this.runFailureAction(); })
                 }
               }
               Button('连接自检', { type: ButtonType.Normal })
@@ -1223,7 +1255,7 @@ export struct HomePage {
               this.UpdateNotice()
             }
 
-            SubscriptionSection({ addRequest: this.addSubscriptionRequest })
+            SubscriptionSection({ addRequest: this.addSubscriptionRequest, refreshRequest: this.refreshSubscriptionRequest })
               .width('100%')
 
 

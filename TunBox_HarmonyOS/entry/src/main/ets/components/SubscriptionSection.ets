@@ -657,7 +657,18 @@ export struct SubscriptionSection {
   }
   @Prop @Watch('openRequestedAddDialog') addRequest: number = 0;
 
+  @Prop @Watch('refreshRequestedSubscription') refreshRequest: number = 0;
+
   private openRequestedAddDialog(): void { this.addDialog.open(); }
+
+  private refreshRequestedSubscription(): void {
+    if (this.refreshing || this.refreshingAll) { return; }
+    const subscriptions = this.service.subscriptions;
+    const active = subscriptions.find((sub: Subscription): boolean => sub.id === ProfileRepository.currentId());
+    const target = active ?? subscriptions[0];
+    if (target === undefined) { this.addDialog.open(); return; }
+    this.refreshOne(target);
+  }
 
   private readonly addDialog: CustomDialogController = new CustomDialogController({
     builder: AddSubDialog({

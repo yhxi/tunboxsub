@@ -5,7 +5,7 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
-import { RouteLogRecord } from '../commons/services/RouteLogRecord';
+import { matchesRouteLogBundle, RouteLogRecord } from '../commons/services/RouteLogRecord';
 import { ActiveRuleInspector } from '../commons/services/ActiveRuleInspector';
 import { SiteRoutingPolicy } from '../commons/services/SiteRoutingPolicy';
 import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
@@ -22,6 +22,8 @@ struct RouteLogsPage {
   @State private recording: boolean = false;
   @State private keyword: string = '';
   @State private selectedApp: string = '';
+  @State private targetBundle: string = '';
+  @State private targetLabel: string = '';
   @State private apps: string[] = [];
   @State private count: number = 0;
   @State private hasRecords: boolean = false;
@@ -35,6 +37,12 @@ struct RouteLogsPage {
   private readonly results: RouteLogRows<RouteLogRecord> = new RouteLogRows<RouteLogRecord>();
   private flushTimer: number = -1;
   private readonly listener: () => void = (): void => this.scheduleRefresh();
+
+  aboutToAppear(): void {
+    const params = this.getUIContext().getRouter().getParams() as Record<string, string> | undefined;
+    this.targetBundle = params?.appBundle ?? '';
+    this.targetLabel = params?.appLabel || this.targetBundle;
+  }
 
   onPageShow(): void {
     this.capture.addListener(this.listener);
@@ -77,7 +85,9 @@ struct RouteLogsPage {
   private filteredRows(rows: RouteLogRecord[]): RouteLogRecord[] {
     const key = this.keyword.trim().toLowerCase();
     const filtered = rows.filter((row: RouteLogRecord): boolean =>
-      row.interrupted || (this.selectedApp.length === 0 || this.selectedApp === row.app)
+      row.interrupted || (this.targetBundle.length > 0
+        ? matchesRouteLogBundle(row.app, this.targetBundle)
+        : this.selectedApp.length === 0 || this.selectedApp === row.app)
         && (this.routeFilter.length === 0 || this.routeFilter === this.routeKind(row))
         && row.destination.toLowerCase().includes(key));
     return this.newestFirst ? filtered : filtered.reverse();
@@ -341,7 +351,11 @@ struct RouteLogsPage {
       .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       .onChange((value: string): void => { this.keyword = value; this.refresh(); })
     Row() {
-      if (this.apps.length > 0) {
+      if (this.targetBundle.length > 0) {
+        Button(this.targetLabel + ' · 清除筛选').fontSize(12).height(32)
+          .accessibilityText('清除 ' + this.targetLabel + ' 的应用筛选')
+          .onClick((): void => { this.targetBundle = ''; this.refresh(); })
+      } else if (this.apps.length > 0) {
         Select(this.appOptions())
           .selected(this.selectedApp.length === 0 ? 0 : this.apps.indexOf(this.selectedApp) + 1)
           .value(this.selectedApp || '全部应用')
@@ -375,7 +389,10 @@ struct RouteLogsPage {
         }, (row: RouteLogRecord): string => `${row.id}|${row.route}`)
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
     } else {
-      Text(this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0
+      Text(this.targetBundle.length > 0
+        ? (this.recording ? '暂无该应用的记录。请打开应用产生流量；绕过 VPN 的流量不会出现在这里。'
+          : '暂无该应用的记录。启用日志后，打开该应用产生流量。')
+        : this.keyword.length > 0 || this.selectedApp.length > 0 || this.routeFilter.length > 0
         ? '没有符合筛选条件的记录'
         : this.recording ? '暂无经过 TunboxSub 的新连接'
           : this.allCaptures ? '暂无日志记录' : '本次没有记录')

@@ -13,6 +13,11 @@ export class RouteLogRecord {
   interrupted: boolean = false;
 }
 
+/** HarmonyOS can report either the bundle process or a named subprocess. */
+export function matchesRouteLogBundle(process: string, bundle: string): boolean {
+  return bundle.length > 0 && (process === bundle || process.startsWith(bundle + ':'));
+}
+
 /** Mihomo emits one route decision per established flow and a different line for failed dials. */
 export function parseRouteLog(text: string, receivedAt: number): RouteLogRecord | null {
   const prefix = /^\[(TCP|UDP)\] (.+)$/.exec(text.trim());
