@@ -5,13 +5,16 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { TopNavBar } from '../components/TopNavBar';
 import { RouteLogRows } from '../components/RouteLogRows';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
-import { matchRouteLogApp, routeLogDomainHint, routeLogHintForBundle, routeLogSearchMatches,
+import { matchRouteLogApp, matchesRouteLogBundle, routeLogDomainHint, routeLogHintForBundle, routeLogSearchMatches,
   RouteLogAppMatch, RouteLogRecord } from '../commons/services/RouteLogRecord';
 import { ActiveRuleInspector } from '../commons/services/ActiveRuleInspector';
+import { AppRoutingPolicy } from '../commons/services/AppRoutingPolicy';
 import { SiteRoutingPolicy } from '../commons/services/SiteRoutingPolicy';
 import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
 import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
+
+const APP_SAMPLE_SECONDS = 15;
 
 @Entry
 @Component
@@ -27,6 +30,9 @@ struct RouteLogsPage {
   @State private targetLabel: string = '';
   @State private targetBypassedAtOpen: boolean = false;
   @State private relatedOnly: boolean = false;
+  @State private appSample: boolean = false;
+  @State private sampleHasStarted: boolean = false;
+  @State private sampleSeconds: number = 0;
   @State private interruptions: number = 0;
   @State private apps: string[] = [];
   @State private count: number = 0;
@@ -37,7 +43,9 @@ struct RouteLogsPage {
   @State private routeFilter: string = '';
   private exporting: boolean = false;
   private rowActionsOpen: boolean = false;
-  private readonly capture: RouteLogCapture = RouteLogCapture.instance();
+  private capture: RouteLogCapture = RouteLogCapture.instance();
+  private sampleLaunched: boolean = false;
+  private countdownTimer: number = -1;
   private readonly results: RouteLogRows<RouteLogRecord> = new RouteLogRows<RouteLogRecord>();
   private flushTimer: number = -1;
   private readonly listener: () => void = (): void => this.scheduleRefresh();
@@ -47,6 +55,11 @@ struct RouteLogsPage {
     this.targetBundle = params?.appBundle ?? '';
     this.targetLabel = params?.appLabel || this.targetBundle;
     this.targetBypassedAtOpen = params?.appVpnRoute === 'bypass';
+    this.appSample = params?.startAppSample === 'yes' && AppRoutingPolicy.isBundleName(this.targetBundle);
+    if (this.appSample) {
+      this.capture = new RouteLogCapture('');
+      return;
+    }
     this.relatedOnly = this.targetBundle.length > 0 && !this.targetBypassedAtOpen
       && (routeLogHintForBundle(this.targetBundle) !== undefined || this.capture.snapshot(true).some(
         (row: RouteLogRecord): boolean => matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.PACKAGE));
@@ -54,16 +67,45 @@ struct RouteLogsPage {
 
   onPageShow(): void {
     this.capture.addListener(this.listener);
-    this.capture.refresh();
+    if (this.appSample && !this.sampleLaunched) { this.startAppSample(); }
+    else { this.capture.refresh(); }
     this.refresh();
   }
 
   onPageHide(): void { this.detach(); }
-  aboutToDisappear(): void { this.detach(); }
+
+  aboutToDisappear(): void {
+    this.detach();
+    if (this.appSample && this.capture.enabled()) { this.capture.stop(); }
+  }
 
   private detach(): void {
     this.capture.removeListener(this.listener);
     if (this.flushTimer >= 0) { clearTimeout(this.flushTimer); this.flushTimer = -1; }
+    this.stopSampleCountdown();
+  }
+
+  private startAppSample(): void {
+    if (this.capture.enabled()) { return; }
+    this.sampleLaunched = true;
+    this.capture.clear();
+    this.keyword = '';
+    this.routeFilter = '';
+    this.capture.start(getContext(this) as Context, APP_SAMPLE_SECONDS, true);
+    this.refresh();
+  }
+
+  private stopSampleCountdown(): void {
+    if (this.countdownTimer >= 0) { clearInterval(this.countdownTimer); this.countdownTimer = -1; }
+  }
+
+  private updateSampleStatus(): void {
+    this.sampleHasStarted = this.capture.hasOpenedStream();
+    this.sampleSeconds = this.sampleHasStarted ? this.capture.remainingSeconds() : 0;
+    if (!this.recording || !this.sampleHasStarted) { this.stopSampleCountdown(); return; }
+    if (this.countdownTimer < 0) {
+      this.countdownTimer = setInterval((): void => { this.sampleSeconds = this.capture.remainingSeconds(); }, 250);
+    }
   }
 
   private scheduleRefresh(): void {
@@ -88,6 +130,7 @@ struct RouteLogsPage {
     this.recording = this.capture.enabled();
     this.phase = this.capture.phase();
     this.logFailure = this.capture.failureReason();
+    if (this.appSample) { this.updateSampleStatus(); }
   }
 
   private filteredRows(rows: RouteLogRecord[]): RouteLogRecord[] {
@@ -97,8 +140,16 @@ struct RouteLogsPage {
     const filtered = rows.filter((row: RouteLogRecord): boolean => {
       if (row.interrupted) { return unfiltered; }
       if (related && matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.NONE) { return false; }
+      if (this.routeFilter.length > 0 && this.routeFilter !== this.routeKind(row)) { return false; }
+      if (this.appSample) {
+        const matchesTarget = matchesRouteLogBundle(row.app, this.targetBundle);
+        const hasIdentity = this.hasBundleIdentity(row.app);
+        if (!matchesTarget && hasIdentity) { return false; }
+        return row.destination.toLowerCase().includes(key) || row.app.toLowerCase().includes(key)
+          || (matchesTarget && this.targetLabel.toLowerCase().includes(key))
+          || (!hasIdentity && '来源未确认'.includes(key));
+      }
       return (this.selectedApp.length === 0 || this.selectedApp === row.app)
-        && (this.routeFilter.length === 0 || this.routeFilter === this.routeKind(row))
         && routeLogSearchMatches(row, key, this.targetBundle, this.targetLabel);
     });
     return this.newestFirst ? filtered : filtered.reverse();
@@ -115,17 +166,19 @@ struct RouteLogsPage {
     let index = 0;
     const targets = new Map<string, number>();
     const lines = rows.map((row: RouteLogRecord): string => {
+      const unconfirmed = this.appSample && !this.hasBundleIdentity(row.app);
       if (!raw) {
         if (row.interrupted) { return '采集中断，期间记录可能缺失'; }
         if (!targets.has(row.destination)) { targets.set(row.destination, ++index); }
         const transport = row.network.toLowerCase() === 'udp' ? 'UDP' : 'TCP';
-        return `目标 ${targets.get(row.destination)} · ${transport} · ${this.routeLabel(row)}`;
+        return `目标 ${targets.get(row.destination)} · ${transport} · ${this.routeLabel(row)}` + (unconfirmed ? ' · 来源未确认' : '');
       }
       return row.interrupted
       ? `${new Date(row.receivedAt).toISOString()} · 采集中断，期间记录可能缺失`
       : `${new Date(row.receivedAt).toISOString()} · ${row.network} · ${row.destination} · ${this.routeLabel(row)} · ${row.route}`
         + (row.rule.length > 0 ? ` · 规则 ${row.rule}` : '')
-        + (row.app.length > 0 ? ` · 来源 ${row.app}` : '');
+        + (unconfirmed ? ' · 来源未确认' : '')
+        + (!unconfirmed && row.app.length > 0 ? ` · 来源 ${row.app}` : '');
     });
     this.exporting = true;
     try {
@@ -163,6 +216,7 @@ struct RouteLogsPage {
     if (this.capture.enabled()) {
       this.capture.stop();
     } else {
+      if (this.appSample) { this.startAppSample(); return; }
       this.allCaptures = false;
       this.capture.start(getContext(this) as Context);
     }
@@ -170,6 +224,16 @@ struct RouteLogsPage {
   }
 
   private statusText(): string {
+    if (this.appSample) {
+      if (!this.recording) {
+        if (this.sampleHasStarted) { return this.capture.timedOut() ? '15 秒采集已结束' : '采集已停止'; }
+        return this.capture.timedOut() ? '日志流未就绪，未开始采集。可再试一次。' : '采集未开始或已取消';
+      }
+      if (this.phase === 'open') { return '正在采集 · 切到目标应用操作'; }
+      if (this.phase === 'waiting') { return '等待 VPN 连接，日志流就绪后开始计时'; }
+      if (this.phase === 'paused' || this.phase === 'retrying') { return '日志流暂时断开，正在等待恢复'; }
+      return '正在连接日志流…';
+    }
     if (this.phase === 'open') { return '正在记录 · 切到其他应用后仍会记录'; }
     if (!this.recording && this.capture.timedOut()) { return '已自动停止 · 本次记录已保留'; }
     if (this.phase === 'connecting') { return '正在连接日志流…'; }
@@ -297,10 +361,25 @@ struct RouteLogsPage {
     }
   }
 
+  private async openAppHistory(): Promise<void> {
+    try {
+      await this.getUIContext().getRouter().pushUrl({
+        url: 'pages/RouteLogsPage',
+        params: { appBundle: this.targetBundle, appLabel: this.targetLabel,
+          appVpnRoute: this.targetBypassedAtOpen ? 'bypass' : '' }
+      });
+    } catch (_error) {
+      promptAction.showToast({ message: '无法打开历史日志，请重试' });
+    }
+  }
+
   @Builder
   LogMenu() {
     Menu() {
-      MenuItem({ content: this.recording ? '停止日志记录' : '启用日志记录' })
+      if (this.appSample) {
+        MenuItem({ content: '查看应用历史日志' }).onClick((): void => { this.openAppHistory(); })
+      }
+      MenuItem({ content: this.recording ? '停止日志记录' : this.appSample ? '再采集 15 秒' : '启用日志记录' })
         .onClick((): void => this.toggle())
       MenuItem({ content: '清空日志' }).enabled(this.hasRecords)
         .onClick((): void => { this.capture.clear(); this.refresh(); })
@@ -330,7 +409,13 @@ struct RouteLogsPage {
       })
   }
 
+  private hasBundleIdentity(process: string): boolean {
+    const separator = process.indexOf(':');
+    return AppRoutingPolicy.isBundleName(separator < 0 ? process : process.substring(0, separator));
+  }
+
   private sourceText(row: RouteLogRecord): string {
+    if (this.appSample && !this.hasBundleIdentity(row.app)) { return '来源未确认'; }
     if (row.app.length > 0) {
       return matchRouteLogApp(row, this.targetBundle) === RouteLogAppMatch.PACKAGE
         ? this.targetLabel + ' · 包名匹配' : row.app;
@@ -346,6 +431,10 @@ struct RouteLogsPage {
   }
 
   private emptyLogText(): string {
+    if (this.appSample && this.keyword.length === 0 && this.routeFilter.length === 0) {
+      if (!this.sampleHasStarted) { return this.recording ? '等待日志流就绪' : '本次未开始采集'; }
+      return this.recording ? '等待新的连接' : '本次没有采集到连接';
+    }
     if (this.targetBundle.length > 0 && this.relatedOnly) {
       return '暂无可关联的连接。可以切换到「全部连接」按域名查找。';
     }
@@ -399,17 +488,23 @@ struct RouteLogsPage {
       Text(this.targetLabel).fontSize(14).fontWeight(FontWeight.Medium).width('100%')
         .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       if (this.targetBypassedAtOpen) {
-        Text('打开日志时，该应用绕过 VPN。下方记录可能来自其他应用或较早的连接。')
+        Text(this.appSample ? '打开日志时，该应用绕过 VPN。采集只记录经过 VPN 的连接。'
+          : '打开日志时，该应用绕过 VPN。下方记录可能来自其他应用或较早的连接。')
           .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
       }
-      Row({ space: 7 }) {
-        this.AppScopeButton('相关连接', true)
-        this.AppScopeButton('全部连接', false)
-      }.width('100%')
-      Text(this.relatedOnly
-        ? '优先按包名匹配，已知服务域名会标记「域名关联」。'
-        : '当前查看所有应用的连接，可按域名或包名查找。')
-        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      if (this.appSample) {
+        Text('采集经过 VPN 的新连接。来源未确认的记录可能包含后台流量。')
+          .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      } else {
+        Row({ space: 7 }) {
+          this.AppScopeButton('相关连接', true)
+          this.AppScopeButton('全部连接', false)
+        }.width('100%')
+        Text(this.relatedOnly
+          ? '优先按包名匹配，已知服务域名会标记「域名关联」。'
+          : '当前查看所有应用的连接，可按域名或包名查找。')
+          .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+      }
     }
     TextInput({ text: this.keyword, placeholder: '搜索域名、IP 或应用' })
       .height(40).width('100%').fontSize(13)
@@ -471,9 +566,9 @@ struct RouteLogsPage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
-        TopNavBar({ title: '实时日志', hasBack: true }) {
+        TopNavBar({ title: this.appSample ? '15 秒日志采集' : '实时日志', hasBack: true }) {
           Row({ space: 6 }) {
-            Button(this.recording ? '停止记录' : '启用日志')
+            Button(this.recording ? '停止记录' : this.appSample ? '再采集 15 秒' : '启用日志')
               .fontSize(12).height(34).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
               .onClick((): void => this.toggle())
             Button({ type: ButtonType.Circle }) {
@@ -487,8 +582,10 @@ struct RouteLogsPage {
         }
         Column({ space: 10 }) {
           Row({ space: 8 }) {
-            Text(this.recording && this.remainingMinutes > 0
-              ? this.statusText() + ' · 剩余 ' + this.remainingMinutes + ' 分钟' : this.statusText())
+            Text(this.statusText() + (this.recording && this.appSample && this.sampleHasStarted
+              ? ' · 剩余 ' + this.sampleSeconds + ' 秒'
+              : this.recording && !this.appSample && this.remainingMinutes > 0
+                ? ' · 剩余 ' + this.remainingMinutes + ' 分钟' : ''))
               .layoutWeight(1).fontSize(11)
               .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             if (this.phase === 'retrying') {
@@ -496,10 +593,12 @@ struct RouteLogsPage {
             }
           }.width('100%')
 
-          Row({ space: 7 }) {
-            this.CaptureScopeButton('本次', false)
-            this.CaptureScopeButton('全部', true)
-          }.width('100%')
+          if (!this.appSample) {
+            Row({ space: 7 }) {
+              this.CaptureScopeButton('本次', false)
+              this.CaptureScopeButton('全部', true)
+            }.width('100%')
+          }
 
           this.LogFeed()
 

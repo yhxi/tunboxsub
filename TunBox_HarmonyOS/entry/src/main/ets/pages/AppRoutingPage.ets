@@ -905,11 +905,12 @@ struct AppRoutingPage {
       if (!this.batchMode) {
         Button('日志').fontSize(11).height(40).padding({ left: 8, right: 8 })
           .backgroundColor(Color.Transparent).fontColor(TunBoxColors.primaryFor(this.themeRevision))
-          .accessibilityText('查看 ' + row.label + ' 的实时日志').enabled(!this.busy)
+          .accessibilityText('开始 ' + row.label + ' 的 15 秒日志采集').enabled(!this.busy)
           .onClick((): void => {
             this.getUIContext().getRouter().pushUrl({
               url: 'pages/RouteLogsPage',
-              params: { appBundle: row.bundleName, appLabel: row.label, appVpnRoute: this.confirmedVpnRoute(row.bundleName) }
+              params: { appBundle: row.bundleName, appLabel: row.label,
+                appVpnRoute: this.confirmedVpnRoute(row.bundleName), startAppSample: 'yes' }
             }).catch((): void => { this.toast('无法打开实时日志'); });
           })
         Button('移除').fontSize(11).height(40).padding({ left: 8, right: 8 })

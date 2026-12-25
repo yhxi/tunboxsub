@@ -74,7 +74,7 @@ export class RouteLogCapture {
       return;
     }
     const minutes = Math.ceil(remaining / MINUTE_MS);
-    AppStorage.setOrCreate(this.countdownKey, minutes);
+    if (this.countdownKey.length > 0) { AppStorage.setOrCreate(this.countdownKey, minutes); }
     this.expiryTimer = setTimeout((): void => {
       this.expiryTimer = -1;
       this.updateCountdown();
@@ -146,7 +146,7 @@ export class RouteLogCapture {
   stop(): void {
     this.requested = false;
     if (this.expiryTimer >= 0) { clearTimeout(this.expiryTimer); this.expiryTimer = -1; }
-    AppStorage.setOrCreate(this.countdownKey, 0);
+    if (this.countdownKey.length > 0) { AppStorage.setOrCreate(this.countdownKey, 0); }
     this.context = null;
     this.waitingForTunnel = false;
     if (this.eventToken >= 0) {
