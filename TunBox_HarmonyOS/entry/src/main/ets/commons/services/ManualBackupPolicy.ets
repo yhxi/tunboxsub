@@ -1,9 +1,19 @@
 import { ProxyNode } from '../models/ProxyNode';
 import { AppSettings, AutoSelectModes } from '../models/AppSettings';
+import { CoreNodeBridge } from '../tunbox/CoreNodeBridge';
+import { isBuiltinPolicy } from '../tunbox/CoreCatalogService';
+import { NodeTruth } from '../tunbox/NodeTruth';
 
 export class ManualBackupPolicy {
-  static candidates(nodes: ProxyNode[], profile: string, main: string): ProxyNode[] {
+  static candidates(nodes: ProxyNode[], profile: string, main: string, hiddenKeys: string[]): ProxyNode[] {
+    const scope = NodeTruth.scope(profile);
+    if (scope.kernel) {
+      // The running catalog also owns provider/YAML nodes that have no server or port in the UI model.
+      return CoreNodeBridge.toProxyNodes(NodeTruth.leaves(scope, 'rule', hiddenKeys)
+        .filter(node => node.name !== main), profile);
+    }
     return nodes.filter((node: ProxyNode): boolean => node.subscriptionId === profile && node.name !== main
+      && node.name.length > 0 && !isBuiltinPolicy(node.name) && !NodeTruth.hidden(node.name, hiddenKeys)
       && node.server.length > 0 && node.port > 0
       && nodes.filter((item: ProxyNode): boolean => item.subscriptionId === profile && item.name === node.name).length === 1);
   }

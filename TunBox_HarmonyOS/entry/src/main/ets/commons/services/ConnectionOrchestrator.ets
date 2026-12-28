@@ -1094,8 +1094,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** User node/group changes always rebuild the proxy session (2026-11-03 requirement). */
   async reconnectWithNode(node: ProxyNode, subs: SubscriptionService, reason: string,
-    modeOverride: string = ''): Promise<boolean> {
-    return this.restartWithSelection(node, subs, reason, modeOverride);
+    modeOverride: string = '', operationCurrent: (() => boolean) | null = null): Promise<boolean> {
+    return this.restartWithSelection(node, subs, reason, modeOverride, operationCurrent);
   }
 
   private smartAvailability: Map<string, boolean> = new Map<string, boolean>();
@@ -1209,7 +1209,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** Latest request wins; a user stop or profile change invalidates every awaiting restart. */
   private async restartWithSelection(node: ProxyNode | null, subs: SubscriptionService,
-    reason: string, modeOverride: string = ''): Promise<boolean> {
+    reason: string, modeOverride: string = '', operationCurrent: (() => boolean) | null = null): Promise<boolean> {
+    if (operationCurrent !== null && (this.restarting || !operationCurrent())) { return false; }
     if (this.disconnectRequested && !this.restarting) { return false; }
     const request = ++this.restartRevision;
     this.wakeRestartExit?.();
@@ -1251,6 +1252,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (target === null || (target.subscriptionId.length > 0 && target.subscriptionId !== profileId)) {
         throw new Error('无法确认当前订阅的连接目标，请重新选择节点');
       }
+      if (operationCurrent !== null && !operationCurrent()) { return false; }
       this.lastSubs = subs;
       const mode = requestedMode || settings.proxyMode;
       AppLogger.info(TAG, `auto-restart (${reason}): node=${target.name} mode=${mode}`);

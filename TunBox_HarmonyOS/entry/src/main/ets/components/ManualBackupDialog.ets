@@ -27,10 +27,22 @@ export struct ManualBackupDialog {
       Text('主节点无法连通、且备用节点通过验证时自动切换。可从首页手动切回主节点。')
         .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       if (this.choices.length > 0) {
-        Select(this.choices.map((name: string): SelectOption => ({ value: name })))
-          .width('100%').selected(this.choices.indexOf(this.selected))
-          .value(this.selected || '选择同一订阅的备用节点')
-          .onSelect((_index: number, value: string): void => { this.selected = value; })
+        Text('选择备用节点（' + this.choices.length + ' 个）').width('100%').fontSize(12)
+          .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        List({ space: 4 }) {
+          ForEach(this.choices, (name: string): void => {
+            ListItem() {
+              Button(name, { type: ButtonType.Normal })
+                .width('100%').height(40).fontSize(13).borderRadius(8)
+                .fontColor(this.selected === name ? TunBoxColors.primaryFor(this.themeRevision)
+                  : TunBoxTextColors.primaryFor(this.themeRevision))
+                .backgroundColor(this.selected === name ? TunBoxColors.primaryLightFor(this.themeRevision)
+                  : Color.Transparent)
+                .accessibilityText(this.selected === name ? name + '，已选中' : name)
+                .onClick((): void => { this.selected = name; })
+            }
+          }, (name: string): string => name)
+        }.width('100%').constraintSize({ maxHeight: 230 })
       } else {
         Text('当前订阅没有可用的备用节点').width('100%').fontSize(12)
           .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))

@@ -9,6 +9,7 @@ import { FormRouteBinding, ROUTE_FORM_NAME } from '../commons/services/FormRoute
 import { ProxyChainActivation } from '../commons/services/ProxyChainActivation';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
 import { ManualBackupPolicy } from '../commons/services/ManualBackupPolicy';
+import { CoreCatalogService } from '../commons/tunbox/CoreCatalogService';
 import { ManualBackupRecovery } from '../commons/services/ManualBackupRecovery';
 import { ManualBackupDialog } from '../components/ManualBackupDialog';
 import { ConnectionTimeline } from '../commons/services/ConnectionTimeline';
@@ -904,20 +905,23 @@ export struct HomePage {
       if (this.backupDialogLoading) { return; }
       this.backupDialogLoading = true;
       const target = this.orchestrator.getCurrentConnectionTarget();
+      const revision = ProfileRepository.revisionOf(profile);
+      const current = (): boolean => this.pageMounted && !this.pendingStop && this.isConnected
+        && profile === ProfileRepository.currentId() && profile === this.orchestrator.appliedProfile()
+        && revision === ProfileRepository.revisionOf(profile) && target !== null
+        && this.orchestrator.getCurrentConnectionTarget()?.generation === target.generation
+        && this.orchestrator.getCurrentConnectionTarget()?.nodeName === active;
       try {
         const snapshot = await SettingsService.loadSnapshot();
         const api = await this.orchestrator.activeTunnelLatencyApi(snapshot);
-        const group = target === null || api === null ? null : await api.readKernelSelection(target.groupName);
-        if (!this.pageMounted || this.pendingStop || !this.isConnected
-          || profile !== ProfileRepository.currentId() || this.orchestrator.getCurrentConnectionTarget()?.nodeName !== active) { return; }
-        if (group !== null) {
-          choices = ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary)
-            .filter((node: ProxyNode): boolean => group.leafMembers.includes(node.name))
-            .map((node: ProxyNode): string => node.name);
-        }
+        if (!current()) { return; }
+        if (api !== null) { await CoreCatalogService.refresh(api, true, profile, current); }
+        if (!current()) { return; }
+        choices = ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary, this.subs.listHiddenKeys())
+          .map((node: ProxyNode): string => node.name);
       } catch (_error) {
         if (!this.pageMounted) { return; }
-        promptAction.showToast({ message: '读取当前策略组失败，请重试' });
+        promptAction.showToast({ message: '读取订阅节点失败，请重试' });
         return;
       } finally {
         this.backupDialogLoading = false;
@@ -935,7 +939,7 @@ export struct HomePage {
     const active = this.orchestrator.getCurrentConnectionTarget()?.nodeName ?? '';
     if (backup.length > 0 && (!this.isConnected || this.pendingStop || this.orchestrator.appliedProfile() !== profile
       || (active !== primary && !this.canRestorePrimary)
-      || !ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary)
+      || !ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary, this.subs.listHiddenKeys())
         .some((node: ProxyNode): boolean => node.name === backup))) {
       promptAction.showToast({ message: '当前线路已变化，请重新设置主备节点' });
       return;
