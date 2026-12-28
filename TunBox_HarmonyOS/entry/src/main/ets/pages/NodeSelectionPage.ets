@@ -1875,13 +1875,17 @@ export struct NodeSelectionView {
     const record = LatencyStoreBridge.recordFor(node.name, this.latencyContext(node));
     if (record === null || record.state === LatencyState.UNTESTED) { return '未测'; }
     if (record.state === LatencyState.TESTING) { return '测速中'; }
-    const text = LatencyStyle.recordText(record, nowMs);
-    if (record.atMs <= 0
-      || record.state === LatencyState.CANCELLED) { return text; }
+    return LatencyStyle.recordText(record, nowMs);
+  }
+
+  private nodeLatencyAge(node: ProxyNode, nowMs: number): string {
+    const record = LatencyStoreBridge.recordFor(node.name, this.latencyContext(node));
+    if (record === null || record.atMs <= 0 || record.state === LatencyState.UNTESTED
+      || record.state === LatencyState.TESTING || record.state === LatencyState.CANCELLED) { return ''; }
     const minutes = Math.max(0, Math.floor((nowMs - record.atMs) / 60000));
     const age = minutes < 1 ? '刚刚' : minutes < 60 ? minutes + ' 分钟前'
       : minutes < 1440 ? Math.floor(minutes / 60) + ' 小时前' : Math.floor(minutes / 1440) + ' 天前';
-    return text + ' · ' + age;
+    return age;
   }
 
   private isDefaultNode(node: ProxyNode): boolean {
@@ -1964,22 +1968,20 @@ export struct NodeSelectionView {
   @Builder
   RealNodeCard(row: NodeRow) {
     Row() {
-      Row({ space: 12 }) {
+      Row({ space: 8 }) {
         if (this.selectMode) {
           this.SelectDot(this.removableNode(row.node)?.id ?? '')
         }
         CountryFlagIcon({ nodeName: row.node.name, iconSize: 26 })
         Column({ space: 3 }) {
-          // ── 第一行：名称 + 延迟 ──
-          // 延迟徽标从卡片右列移入名称行末：名称 layoutWeight(1) 吃满剩余宽度，
-          // 延迟固定靠右；徽标/↻ 的 onClick 与「点行选中」是父子关系，
-          // ArkUI 点击命中子组件即消费、不冒泡，测速不会误触发选中。
-          Row({ space: 8 }) {
+          // Keep the latency value and retest action compact so they do not crowd out the node name.
+          Row({ space: 6 }) {
             Text(NodeDisplay.withoutLeadingFlag(row.node.name))
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.isPickedNode(row.node) ? Ui.primaryFor(this.themeRevision) : Ui.textPrimaryFor(this.themeRevision))
               .maxLines(1)
+              .wordBreak(WordBreak.BREAK_ALL)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
             Row({ space: 2 }) {
@@ -1988,18 +1990,23 @@ export struct NodeSelectionView {
                 .fontWeight(FontWeight.Medium)
                 .fontColor(LatencyStyle.recordColor(LatencyStoreBridge.recordFor(row.node.name,
                   this.latencyContext(row.node)), this.latencyRenderAt, this.themeRevision))
+              if (this.nodeLatencyAge(row.node, this.latencyRenderAt).length > 0) {
+                Text(this.nodeLatencyAge(row.node, this.latencyRenderAt)).fontSize(10)
+                  .fontColor(Ui.textSecondaryFor(this.themeRevision))
+                  .maxLines(1)
+              }
               Image($r('app.media.ic_refresh'))
                 .width(14).height(14)
                 .fillColor(Ui.textSecondaryFor(this.themeRevision))
-                .padding({ left: 2, right: 6 })
+                .padding({ left: 2 })
                 .onClick(() => this.testOne(row.node))
             }
             .onClick(() => this.testOne(row.node))
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
-          // ── 第二行：协议小字 + 状态徽标 ──
-          Row({ space: 6 }) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center,
+            space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(3) } }) {
             this.ProtocolText(row.node)
             if (this.isPinned(row.node)) {
               Text('已置顶').fontSize(10).fontColor(Ui.primaryFor(this.themeRevision))
@@ -2009,6 +2016,7 @@ export struct NodeSelectionView {
             if (this.filterSubId.length === 0) {
               Text(this.searchSourceName(row.node)).fontSize(10)
                 .fontColor(Ui.textSecondaryFor(this.themeRevision))
+                .constraintSize({ maxWidth: '100%' })
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             if (row.node.name === this.liveExitName && row.node.subscriptionId === this.liveExitProfileId) {
@@ -2018,7 +2026,8 @@ export struct NodeSelectionView {
               Text('手动默认').fontSize(10).fontColor(Ui.primaryFor(this.themeRevision))
             }
             this.NodeStatusBadge(row.status)
-          }
+
+          }.width('100%')
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -2029,19 +2038,18 @@ export struct NodeSelectionView {
 
       if (!this.selectMode) {
         Button('⋯', { type: ButtonType.Normal })
-          .width(44).height(44).fontSize(17).backgroundColor(Color.Transparent)
+          .width(38).height(44).padding(0).fontSize(17).backgroundColor(Color.Transparent)
           .fontColor(Ui.primaryFor(this.themeRevision))
           .accessibilityText(row.node.name + '，更多操作')
           .onClick((): void => { this.showNodeActions(row.node); })
       }
       Image($r('app.media.ic_check'))
-        .width(18).height(18)
+        .width(16).height(16)
         .fillColor(Ui.primaryFor(this.themeRevision))
-        .width(24)
         .opacity(this.isPickedNode(row.node) ? 1 : 0)
     }
     .width('100%')
-    .padding({ left: 14, right: 6, top: 10, bottom: 10 })
+    .padding({ left: 12, right: 4, top: 10, bottom: 10 })
     .borderRadius(16)
     .backgroundColor(this.isPickedNode(row.node) ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
     .borderWidth(this.isPickedNode(row.node) ? 1.5 : 1)
