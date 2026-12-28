@@ -44,6 +44,9 @@ import { ProxyNode } from '../commons/models/ProxyNode';
 import { NodeSortSnapshot } from '../commons/services/NodeSortPersistence';
 
 const TAG = 'HomePage';
+const EXIT_RECHECK_DELAYS_MS: number[] = [1200, 3000, 7500, 15000, 30000, 60000, 60000, 60000, 60000];
+const EXIT_RECHECK_AGE_MS = 60000;
+const EXIT_WARNING_FAILURES = 2;
 
 @Component
 export struct HomePage {
@@ -89,7 +92,7 @@ export struct HomePage {
   @State private checkingConnection: boolean = false;
   @State private repairingConnection: boolean = false;
   @State publicIpError: string = '';
-  @State private publicIpLastQueryFailed: boolean = false;
+  @State private exitProbeFailures: number = 0;
   /**
    * 公网 IP 查询代次（2026-10-19 稳定性）。
    * 每次 refreshPublicIp 自增；回调只在「自己仍是最新一次」时写 UI。
@@ -185,9 +188,10 @@ export struct HomePage {
     }
     this.applyOrchestratorState();
     this.onRouteCardRequest();
-    if (this.isConnected && this.publicIp.length === 0 && !this.publicIpRefreshing) {
-      this.refreshPublicIp('home-shown');
-      this.schedulePublicIpRecover();
+    if (this.isConnected && !this.publicIpRefreshing && this.ipRecoverTimer < 0
+      && (this.publicIp.length === 0 || this.exitProbeFailures > 0
+        || Date.now() - this.exitVerifiedAt >= EXIT_RECHECK_AGE_MS)) {
+      this.recheckExit('home-shown');
     }
   }
 
@@ -452,42 +456,32 @@ export struct HomePage {
     this.schedulePublicIpRecover();
   }
 
-  /**
-   * 重连完成后的出口 IP 补齐（2026-10-28 用户报障）。
-   *
-   * 现象：连接状态下换订阅 / 换节点会触发自动重连，重连完成后启动按钮上的公网 IP
-   * 不再显示，必须手动断开再连接才恢复。
-   *
-   * 原因链：
-   *   ① 换订阅 / 换节点会 bump public_ip_revision → 本页清空 publicIp 并立刻查询；
-   *   ② 那一刻隧道正在拆建（reconnectWithNode = disconnect → 600ms → connect），
-   *      `AppProxyRoute.isReady()` 为 false，查询只能走直连或被直接失败；
-   *   ③ 状态翻回 CONNECTED 之后**没有任何补查** → IP 区一直是空的。
-   *
-   * 现在：仅当「已连接 + IP 为空」时，按 1.2s 间隔补查，最多 5 次。
-   * 已有查询在飞时先让位（不叠请求）；拿到 IP 立即停。
-   */
+  private shouldRecheckExit(): boolean {
+    return this.pageMounted && this.isConnected && !this.pendingStop
+      && (this.publicIp.length === 0 || this.exitProbeFailures > 0);
+  }
+
+  private recheckExit(trigger: string): void {
+    if (!this.pageMounted || !this.isConnected || this.publicIpRefreshing || this.pendingStop) { return; }
+    this.stopPublicIpRecover();
+    this.refreshPublicIp(trigger).finally((): void => { this.schedulePublicIpRecover(); });
+  }
+
+  /** Retry the current exit while a short upstream outage clears. */
   private schedulePublicIpRecover(): void {
-    if (!this.pageMounted || !this.isConnected || this.publicIp.length > 0) {
-      return;
-    }
-    if (this.ipRecoverTimer >= 0 || this.ipRecoverTries >= 5) {
-      return;
-    }
+    if (!this.shouldRecheckExit() || this.ipRecoverTimer >= 0
+      || this.ipRecoverTries >= EXIT_RECHECK_DELAYS_MS.length) { return; }
+    const delay = this.publicIpRefreshing ? EXIT_RECHECK_DELAYS_MS[0] : EXIT_RECHECK_DELAYS_MS[this.ipRecoverTries];
     this.ipRecoverTimer = setTimeout((): void => {
       this.ipRecoverTimer = -1;
-      if (!this.pageMounted || !this.isConnected || this.publicIp.length > 0) {
-        return;
-      }
+      if (!this.shouldRecheckExit()) { return; }
       if (this.publicIpRefreshing) {
         this.schedulePublicIpRecover();
         return;
       }
-      this.ipRecoverTries = this.ipRecoverTries + 1;
-      this.refreshPublicIp('reconnect-recover', false)
-        .then((): void => { this.schedulePublicIpRecover(); })
-        .catch((): void => { this.schedulePublicIpRecover(); });
-    }, 1200);
+      this.ipRecoverTries++;
+      this.refreshPublicIp('reconnect-recover').finally((): void => { this.schedulePublicIpRecover(); });
+    }, delay);
   }
 
   private stopPublicIpRecover(): void {
@@ -838,7 +832,10 @@ export struct HomePage {
 
   private connectionOverview(): string {
     if (this.connectionIssue.length > 0) { return '连接异常 · ' + this.connectionIssue; }
-    return '已连接';
+    if (this.exitProbeFailures >= EXIT_WARNING_FAILURES) { return 'VPN 已建立 · 出口验证连续失败'; }
+    if (this.publicIpRefreshing) { return 'VPN 已建立 · 正在验证出口…'; }
+    return this.exitProbeFailures === 0 && this.exitVerifiedAt > 0
+      ? 'VPN 已建立 · 出口已验证' : 'VPN 已建立 · 出口待验证';
   }
 
   private refreshDiagnostics(): void {
@@ -881,7 +878,7 @@ export struct HomePage {
     if (clearBefore) {
       this.publicIp = '';
       this.exitVerifiedAt = 0;
-	  this.publicIpLastQueryFailed = false;
+      this.exitProbeFailures = 0;
       this.connectionIssue = '';
     }
     const state = this.orchestrator.state;
@@ -896,7 +893,7 @@ export struct HomePage {
       const current = (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state;
       if (state === ConnState.CONNECTED && !await this.orchestrator.ensureExitQueryRoute()) {
         if (current() && this.publicIp.length === 0) { this.publicIpError = '出口查询通道暂未就绪'; }
-		if (current()) { this.publicIpLastQueryFailed = true; }
+        if (current()) { this.exitProbeFailures++; }
         return;
       }
       if (!current()) { return; }
@@ -908,11 +905,11 @@ export struct HomePage {
       if (!this.pageMounted || this.orchestrator.state !== state) { return; }
       if (info.ip.length > 0) {
         this.publicIp = info.ip;
-		this.publicIpLastQueryFailed = false;
+        this.exitProbeFailures = 0;
         this.exitVerifiedAt = state === ConnState.CONNECTED ? Date.now() : 0;
         this.publicIpError = '';
       } else {
-	    this.publicIpLastQueryFailed = true;
+        if (state === ConnState.CONNECTED) { this.exitProbeFailures++; }
         // 保留上一次成功的值；只有从来没有成功过才显示失败文案。
         if (this.publicIp.length === 0) {
           // 已连接却连「主端点 + 备用端点」都拿不到 IP —— 这不是显示问题，
@@ -925,9 +922,9 @@ export struct HomePage {
         }
       }
     } catch (e) {
-      if (seq === this.ipQuerySeq) {
+      if (this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state) {
         AppLogger.warn('HomePage', `refreshPublicIp(${trigger}) threw: ${AppLogger.errText(e)}`);
-		this.publicIpLastQueryFailed = true;
+        if (state === ConnState.CONNECTED) { this.exitProbeFailures++; }
         if (this.publicIp.length === 0) {
           this.publicIpError = this.isConnected
             ? '出口 IP 暂未查到'
@@ -952,6 +949,7 @@ export struct HomePage {
   private invalidatePublicIpQueries(): void {
     this.ipQuerySeq = this.ipQuerySeq + 1;
     this.publicIpRefreshing = false;
+    this.exitProbeFailures = 0;
   }
 
   private async toggleConnection(): Promise<void> {
@@ -1136,20 +1134,27 @@ export struct HomePage {
                 : this.isConnected && !this.pendingStop && !this.isStopping ? this.connectionOverview() : this.connectionStatusText())
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                .fontColor(this.isConnected && !this.pendingStop && this.routeSwitchStatus.length === 0
+                  && this.exitProbeFailures >= EXIT_WARNING_FAILURES ? TunBoxColors.danger
+                  : TunBoxTextColors.primaryFor(this.themeRevision))
               if (this.isConnected && this.routeSwitchStatus.length === 0 && !this.pendingStop && !this.isStopping) {
                 Text('点击拨盘断开').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-				if (this.publicIp.length > 0) { Text('出口 IP：' + this.publicIp).width('100%').textAlign(TextAlign.Center).fontSize(13).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).maxLines(2) }
+				if (this.publicIp.length > 0) { Text((this.exitProbeFailures > 0 ? '上次出口 IP：' : '出口 IP：') + this.publicIp).width('100%').textAlign(TextAlign.Center).fontSize(13).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).maxLines(2) }
 				if (this.publicIp.length > 0 && this.exitVerifiedAt > 0) { Text('最近验证：' + new Date(this.exitVerifiedAt).toLocaleString()).fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)) }
-                Text(this.publicIpRefreshing ? '正在验证出口...' : this.publicIpLastQueryFailed ? '出口查询失败' : this.publicIp.length > 0 ? '出口已验证' : '出口未验证')
-                  .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
                 if (this.connectionIssue.length > 0) {
                   Button(this.repairingConnection ? '正在恢复…' : '重建 VPN 连接').height(36).fontSize(12)
                     .enabled(!this.repairingConnection)
                     .onClick((): void => { this.repairConnection(); })
-                } else if (!this.publicIpRefreshing && (this.publicIpLastQueryFailed || this.publicIp.length === 0)) {
-                  Button('重试出口查询').height(36).fontSize(12)
-                    .onClick((): void => { this.refreshPublicIp('home-exit-ip-retry'); })
+                } else if (this.exitProbeFailures > 0 || (!this.publicIpRefreshing && this.publicIp.length === 0)) {
+                  Row({ space: 8 }) {
+                    Button('重试当前节点').height(36).fontSize(12)
+                      .enabled(!this.publicIpRefreshing)
+                      .onClick((): void => { this.recheckExit('home-exit-ip-retry'); })
+                    if (this.exitProbeFailures >= EXIT_WARNING_FAILURES) {
+                      Button('更换节点').height(36).fontSize(12)
+                        .onClick((): void => { this.onOpenNodes(); })
+                    }
+                  }
                 }
               }
               if (this.pageReady && !this.isConnected && !this.isConnecting
