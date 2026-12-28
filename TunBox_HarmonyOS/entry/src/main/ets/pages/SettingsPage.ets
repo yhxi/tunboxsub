@@ -40,8 +40,9 @@ import { SubConverter } from '../commons/tunbox/SubConverter';
 import { ProfileConfigMerger } from '../commons/tunbox/ProfileConfigMerger';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { DiagnosticExportService } from '../commons/services/DiagnosticExportService';
+import { DiagnosticDateRange } from '../commons/services/DiagnosticDateRange';
+import { DiagnosticExportDialog } from '../components/DiagnosticExportDialog';
 import { UpdateChecker } from '../commons/services/UpdateChecker';
-import { picker } from '@kit.CoreFileKit';
 import { UpdateDialog } from '../components/UpdateDialog';
 
 /**
@@ -98,6 +99,7 @@ export struct SettingsView {
   @State updateStatus: string = '';
   private updateViewActive: boolean = false;
   private updateDialog?: CustomDialogController;
+  private diagnosticDialog?: CustomDialogController;
   @State floatingQuickLaunchEnabled: boolean = false;
   @StorageLink('reduce_motion') private reduceMotion: boolean = false;
   /** 顶栏标题（app.string.settings_title 的本地化取值；TopNavBar.title 为 string 型） */
@@ -128,6 +130,7 @@ export struct SettingsView {
   aboutToDisappear(): void {
     this.updateViewActive = false;
     this.updateDialog?.close();
+    this.diagnosticDialog?.close();
     if (this.shownBridge !== undefined) {
       this.shownBridge.setShowHandler(null);
     }
@@ -202,18 +205,27 @@ export struct SettingsView {
     }
   }
 
-  private async exportDiagnosticLogs(): Promise<void> {
+  private chooseDiagnosticRange(): void {
+    if (this.collectingLogs) { return; }
+    this.diagnosticDialog = new CustomDialogController({
+      builder: DiagnosticExportDialog({
+        onExport: (range: DiagnosticDateRange | null): void => { this.exportDiagnosticLogs(range); }
+      })
+    });
+    this.diagnosticDialog.open();
+  }
+
+  private async exportDiagnosticLogs(range: DiagnosticDateRange | null): Promise<void> {
     if (this.collectingLogs) { return; }
     this.collectingLogs = true;
     try {
       const context = getContext(this) as Context;
-      const dialog = new picker.DocumentViewPicker(context);
-      const options = new picker.DocumentSaveOptions();
-      options.newFileNames = [`TunboxSub-diagnostics-${Date.now()}.txt`];
-      options.fileSuffixChoices = ['诊断日志|.txt'];
-      const uris = await dialog.save(options);
-      if (uris.length === 0) { return; }
-      const count = await DiagnosticExportService.export(context, uris[0], String(this.orchestrator.state));
+      const count = await DiagnosticExportService.save(context, String(this.orchestrator.state), range);
+      if (count < 0) { return; }
+      if (range !== null && count === 0) {
+        promptAction.showToast({ message: '所选日期没有保留的诊断记录' });
+        return;
+      }
       promptAction.showToast({ message: `已导出诊断日志（${count} 个来源），分享前请检查隐私` });
     } catch (e) {
       AppLogger.error('SettingsPage', `diagnostic export failed: ${AppLogger.errText(e)}`);
@@ -614,13 +626,13 @@ export struct SettingsView {
                   Image($r('app.media.ic_arrow_right'))
                     .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
                 }.width('100%').alignItems(VerticalAlign.Center)
-                Text('收集应用、VPN、内核及资源记录，自动脱敏；不包含订阅配置。')
+                Text('可选择日期范围或导出全部。诊断日志会自动脱敏。')
                   .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
               }
               .width('100%')
               .padding({ top: 8, bottom: 8 })
               .enabled(!this.collectingLogs)
-              .onClick(() => this.exportDiagnosticLogs())
+              .onClick(() => this.chooseDiagnosticRange())
               Divider().color(TunBoxColors.cardBorder(this.themeRevision))
               this.SettingsLink($r('app.media.ic_shield'), '隐私与网络请求', (): string =>
                 '查看出口查询、更新检查和日志分享使用的数据', (): void => {

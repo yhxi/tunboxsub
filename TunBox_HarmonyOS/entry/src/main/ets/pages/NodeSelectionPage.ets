@@ -1371,13 +1371,17 @@ export struct NodeSelectionView {
       return;
     }
     const candidates = this.targetNodes();
-    const list = scope === 'pinned' ? candidates.filter((node: ProxyNode): boolean => this.isPinned(node))
+    const backupProfile = this.settings.manualBackupProfileId;
+    const pair = scope === 'backup-pair' ? this.subs.nodesOf(backupProfile).filter((node: ProxyNode): boolean =>
+      node.name === this.settings.manualBackupPrimary || node.name === this.settings.manualBackupNode) : candidates;
+    const list = scope === 'backup-pair' ? (pair.length === 2 ? pair : [])
+      : scope === 'pinned' ? candidates.filter((node: ProxyNode): boolean => this.isPinned(node))
       : scope === 'timeout' ? candidates.filter((node: ProxyNode): boolean =>
         LatencyStoreBridge.recordFor(node.name, this.latencyContext(node))?.state === LatencyState.TIMEOUT)
       : candidates;
     if (list.length === 0) {
       promptAction.showToast({ message: scope === 'pinned' ? '当前范围没有置顶节点'
-        : scope === 'timeout' ? '当前范围没有测速超时的节点' : '暂无可测速的节点' });
+        : scope === 'backup-pair' ? '主备节点不可用，请回首页重新设置' : scope === 'timeout' ? '当前范围没有测速超时的节点' : '暂无可测速的节点' });
       return;
     }
     const progress = await this.runLatency(list, true, true);
@@ -1732,6 +1736,10 @@ export struct NodeSelectionView {
               .onClick((): void => { this.testAll('pinned'); })
             Button('重测超时').fontSize(12).height(34).enabled(!this.batchTesting)
               .onClick((): void => { this.testAll('timeout'); })
+            if (this.settings.manualBackupNode.length > 0) {
+              Button('复测主备').fontSize(12).height(34).enabled(!this.batchTesting)
+                .onClick((): void => { this.testAll('backup-pair'); })
+            }
           }.width('100%').padding({ left: 16, right: 16, bottom: 6 })
         }
         TextInput({ placeholder: '搜索节点名…', text: this.searchText })
@@ -1868,8 +1876,8 @@ export struct NodeSelectionView {
     if (record === null || record.state === LatencyState.UNTESTED) { return '未测'; }
     if (record.state === LatencyState.TESTING) { return '测速中'; }
     const text = LatencyStyle.recordText(record, nowMs);
-    if (record === null || record.atMs <= 0
-      || (record.state !== LatencyState.MEASURED && record.state !== LatencyState.TIMEOUT)) { return text; }
+    if (record.atMs <= 0
+      || record.state === LatencyState.CANCELLED) { return text; }
     const minutes = Math.max(0, Math.floor((nowMs - record.atMs) / 60000));
     const age = minutes < 1 ? '刚刚' : minutes < 60 ? minutes + ' 分钟前'
       : minutes < 1440 ? Math.floor(minutes / 60) + ' 小时前' : Math.floor(minutes / 1440) + ' 天前';

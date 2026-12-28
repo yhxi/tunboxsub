@@ -49,9 +49,9 @@ export class ProfileNodeChanges {
     const oldNodes = ProfileNodeChanges.nodes(versions[0].config);
     const newNodes = ProfileNodeChanges.nodes(versions[1].config);
     if (!oldNodes.has(name)) { return ''; }
-    if (!newNodes.has(name)) { return '更新前使用的节点已移除或改名'; }
+    if (!newNodes.has(name)) { return '当前使用或已保存的节点已移除或改名'; }
     if (ProfileNodeChanges.signatures(versions[0].config).get(name)
-      === ProfileNodeChanges.signatures(versions[1].config).get(name)) { return '当前节点参数未变化'; }
-    return '更新前使用的节点 · ' + ProfileNodeChanges.describe(oldNodes.get(name), newNodes.get(name));
+      === ProfileNodeChanges.signatures(versions[1].config).get(name)) { return ''; }
+    return '当前使用或已保存的节点 · ' + ProfileNodeChanges.describe(oldNodes.get(name), newNodes.get(name));
   }
 }

@@ -390,6 +390,7 @@ struct AppRoutingPage {
   @State needsReview: boolean = false;
   @State query: string = '';
   @State selectedOnly: boolean = false;
+  @State private changedOnly: boolean = false;
   @State rows: RoutingRow[] = [];
   @State busy: boolean = true;
   @State ready: boolean = false;
@@ -448,11 +449,13 @@ struct AppRoutingPage {
     this.vpnTransition = isBusyState(this.orchestrator.state) || this.orchestrator.isRestarting();
     this.checkingVpn = false;
     this.liveRouting = null;
-    if (!authority.connected || authority.appRoutingMode.length === 0) { return; }
-    try {
-      this.liveRouting = AppRoutingPolicy.fromTransport(authority.appRoutingMode, authority.appRoutingPackagesJson, false);
-      if (this.savedRoutingApplied()) { this.resultText = ''; }
-    } catch (_error) { /* 旧会话或无效快照留作待确认。 */ }
+    if (authority.connected && authority.appRoutingMode.length > 0) {
+      try {
+        this.liveRouting = AppRoutingPolicy.fromTransport(authority.appRoutingMode, authority.appRoutingPackagesJson, false);
+        if (this.savedRoutingApplied()) { this.resultText = ''; }
+      } catch (_error) { /* 旧会话或无效快照留作待确认。 */ }
+    }
+    if (this.changedOnly) { this.rebuild(); }
   }
 
   private refreshSavedRouting(): void {
@@ -557,7 +560,9 @@ struct AppRoutingPage {
 
   private rebuild(): void {
     const rows: RoutingRow[] = [];
-    const savedPackages = this.included.concat(this.excluded);
+    const baseline = this.changeBaseline();
+    const savedPackages = this.included.concat(this.excluded,
+      this.changedOnly && baseline !== null ? baseline.packages : []);
     // 预置鸿蒙常用应用包名（用户 2026-10-14 提供）：默认全部不勾选，
     // 用户按需勾选（selected 仅在已存名单中才置位，见 addRow）。
     // 2026-10-18 用户要求：**自带包名也必须能删** —— 这里跳过用户已删除的那些
@@ -574,9 +579,12 @@ struct AppRoutingPage {
     const keyword = normalizeAppSearch(this.query);
     for (const row of rows) {
       row.searchRank = keyword.length > 0 ? appSearchRank(row.label, row.bundleName, row.aliases, keyword)
-        : row.searchOnly ? 0 : 1;
+        : row.searchOnly && !this.changedOnly ? 0 : 1;
     }
-    this.rows = rows.filter((r: RoutingRow) => r.searchRank > 0 && (!this.selectedOnly || r.selected))
+    this.rows = rows.filter((r: RoutingRow): boolean => r.searchRank > 0 && (this.changedOnly
+      ? !this.needsReview && baseline !== null
+        && this.routeLabel(baseline.mode, baseline.packages.includes(r.bundleName)) !== this.routeLabel(this.mode, r.selected)
+      : !this.selectedOnly || r.selected))
       .sort((a: RoutingRow, b: RoutingRow) => b.searchRank - a.searchRank || a.label.localeCompare(b.label));
     // 批量删除的勾选只保留仍存在的条目（搜索过滤不清空勾选，删除后不留幽灵计数）
     this.pendingDeletes = this.pendingDeletes.filter((name: string) => rows.some((r: RoutingRow) => r.bundleName === name));
@@ -655,6 +663,7 @@ struct AppRoutingPage {
   private toggleBatchMode(): void {
     if (this.busy) { return; }
     this.batchMode = !this.batchMode;
+    if (this.changedOnly) { this.changedOnly = false; this.rebuild(); }
     this.pendingDeletes = [];
   }
 
@@ -827,13 +836,14 @@ struct AppRoutingPage {
   SelectionViewButton(onlySelected: boolean) {
     Button(onlySelected ? `已选（${this.current().length}）` : '全部应用')
       .fontSize(12).height(36).padding({ left: 10, right: 10 })
-      .fontWeight(this.selectedOnly === onlySelected ? FontWeight.Bold : FontWeight.Medium)
-      .fontColor(this.selectedOnly === onlySelected
+      .fontWeight(!this.changedOnly && this.selectedOnly === onlySelected ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(!this.changedOnly && this.selectedOnly === onlySelected
         ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.textSecondaryFor(this.themeRevision))
-      .backgroundColor(this.selectedOnly === onlySelected
+      .backgroundColor(!this.changedOnly && this.selectedOnly === onlySelected
         ? TunBoxColors.primaryLightFor(this.themeRevision) : Color.Transparent)
       .enabled(!this.busy)
       .onClick(() => {
+        this.changedOnly = false;
         this.selectedOnly = onlySelected;
         if (onlySelected) { this.query = ''; }
         this.rebuild();
@@ -850,9 +860,19 @@ struct AppRoutingPage {
     return this.routeLabel(live.mode, live.packages.includes(bundle)) === '绕过 VPN' ? 'bypass' : 'tunnel';
   }
 
+  private changeBaseline(): AppRoutingRuntime | null {
+    return this.vpnConnected && !this.vpnTransition && this.liveRouting !== null ? this.liveRouting : this.savedRouting;
+  }
+
   private rowRoutingText(row: RoutingRow): string {
     if (this.needsReview) { return '分流待确认'; }
     const draft = this.routeLabel(this.mode, row.selected);
+    if (this.changedOnly) {
+      const baseline = this.changeBaseline();
+      if (baseline !== null) {
+        return this.routeLabel(baseline.mode, baseline.packages.includes(row.bundleName)) + ' → ' + draft;
+      }
+    }
     const live = this.liveRouting;
     if (!this.vpnTransition && live !== null && this.vpnConnected) {
       const applied = this.routeLabel(live.mode, live.packages.includes(row.bundleName));
@@ -1017,6 +1037,11 @@ struct AppRoutingPage {
                 this.SelectionViewButton(false)
                 this.SelectionViewButton(true)
               }
+              if (!this.batchMode) {
+                Button(this.changedOnly ? '查看全部' : '只看改动').fontSize(12).height(36)
+                  .enabled(!this.busy && !this.needsReview && this.changeBaseline() !== null)
+                  .onClick((): void => { this.changedOnly = !this.changedOnly; this.selectedOnly = false; this.rebuild(); })
+              }
               Blank()
               Button(this.batchMode ? '退出批量' : '批量删除').fontSize(12).height(36)
                 .fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).backgroundColor(Color.Transparent)
@@ -1029,7 +1054,7 @@ struct AppRoutingPage {
               }, (row: RoutingRow) => `${row.bundleName}:${row.selected}`)
               if (this.rows.length === 0) {
                 ListItem() {
-                  Text(this.selectedOnly
+                  Text(this.changedOnly ? '当前范围没有分流方向变化' : this.selectedOnly
                     ? this.query.length > 0 ? '没有符合条件的已选应用' : '还没勾选应用，点「全部应用」开始选择。'
                     : '没有匹配项，可手动添加鸿蒙包名。')
                     .fontSize(13).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).padding(22)

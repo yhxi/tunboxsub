@@ -1604,8 +1604,9 @@ export struct SubscriptionSection {
     try {
       this.setRefreshImpact(id, '');
       if (revision.length === 0 || ProfileRepository.revisionOf(id) === revision) { return; }
+      const newRevision = ProfileRepository.revisionOf(id);
       const impact = await ProfileNodeChanges.activeImpact(id, revision, node);
-      if (impact.length > 0) { this.setRefreshImpact(id, impact); }
+      if (impact.length > 0 && ProfileRepository.revisionOf(id) === newRevision) { this.setRefreshImpact(id, impact); }
     } catch (_error) {
       // 刷新已完成，差异仍可在历史页重试。
     }
@@ -1613,8 +1614,15 @@ export struct SubscriptionSection {
 
   private activeRefreshNode(id: string): string {
     const orchestrator = ConnectionOrchestrator.instance();
-    return orchestrator.state === ConnState.CONNECTED && orchestrator.appliedProfile() === id
-      ? orchestrator.currentNodeName() : '';
+    if (orchestrator.state === ConnState.CONNECTED && orchestrator.appliedProfile() === id) {
+      return orchestrator.currentNodeName();
+    }
+    const settings = SettingsService.peek();
+    if (settings === null) { return ''; }
+    if (settings.preferredNodeSubscriptionId === id && settings.preferredNodeName.length > 0) {
+      return settings.preferredNodeName;
+    }
+    return AppSettings.rememberedPreferredNodeName(settings.preferredNodeNamesBySubscription, id);
   }
 
   private async refreshOne(sub: Subscription): Promise<string> {

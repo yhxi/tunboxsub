@@ -1575,12 +1575,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * 运行中直接切换节点：通过 controller PUT /proxies 热切换，保持 VPN/TUN/Core。
    * 仅在当前已连接且节点存在于上次订阅快照时生效；否则返回 false 由调用方回退重连。
    */
-  async switchNodeHot(nodeName: string, candidate: ProxyNode | null = null): Promise<boolean> {
+  async switchNodeHot(nodeName: string, candidate: ProxyNode | null = null,
+    operationCurrent: () => boolean = (): boolean => true): Promise<boolean> {
     const seq = this.connectSeq;
     const generation = this.sessionGeneration;
     const profileId = ProfileRepository.currentId();
     const revision = ProfileRepository.revisionOf(profileId);
-    const current = (): boolean => this.isRuleSessionCurrent(seq, generation)
+    const current = (): boolean => operationCurrent() && this.isRuleSessionCurrent(seq, generation)
       && profileId === ProfileRepository.currentId() && profileId === this.appliedProfileId
       && revision === this.appliedProfileRevision && revision === ProfileRepository.revisionOf(profileId);
     const task = this.lifecycleWrites.then(async (): Promise<boolean> => {

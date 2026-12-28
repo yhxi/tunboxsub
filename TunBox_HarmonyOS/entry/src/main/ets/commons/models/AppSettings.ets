@@ -126,6 +126,9 @@ export class AppSettingsJson {
   preferredNodeName: string = '';
   /** 每个订阅各自记住的手动选择节点（JSON：订阅 id → 节点名），见 AppSettings 同名字段 */
   preferredNodeNamesBySubscription: string = '';
+  manualBackupProfileId: string = '';
+  manualBackupPrimary: string = '';
+  manualBackupNode: string = '';
   defaultNodeNamesBySubscription: string = '';
   automaticGroupNamesBySubscription: string = '';
   autoUpdateSubscription: boolean = true;
@@ -360,6 +363,9 @@ export class AppSettings {
    * 只存名字不存 id：解析表按位置生成 id（`<subId>-mN`），刷新后会漂移。
    */
   preferredNodeNamesBySubscription: string = '';
+  manualBackupProfileId: string = '';
+  manualBackupPrimary: string = '';
+  manualBackupNode: string = '';
   defaultNodeNamesBySubscription: string = '';
   automaticGroupNamesBySubscription: string = '';
   selectedSubscriptionId: string = '';
@@ -486,6 +492,9 @@ export class AppSettings {
     j.preferredNodeSubscriptionId = this.preferredNodeSubscriptionId;
     j.preferredNodeName = this.preferredNodeName;
     j.preferredNodeNamesBySubscription = this.preferredNodeNamesBySubscription;
+    j.manualBackupProfileId = this.manualBackupProfileId;
+    j.manualBackupPrimary = this.manualBackupPrimary;
+    j.manualBackupNode = this.manualBackupNode;
     j.defaultNodeNamesBySubscription = this.defaultNodeNamesBySubscription;
     j.automaticGroupNamesBySubscription = this.automaticGroupNamesBySubscription;
     j.autoUpdateSubscription = this.autoUpdateSubscription;
@@ -748,6 +757,9 @@ export class AppSettings {
       ? j.automaticGroupNamesBySubscription : '';
     s.defaultNodeNamesBySubscription = typeof j.defaultNodeNamesBySubscription === 'string'
       ? j.defaultNodeNamesBySubscription : '';
+    s.manualBackupProfileId = typeof j.manualBackupProfileId === 'string' ? j.manualBackupProfileId : '';
+    s.manualBackupPrimary = typeof j.manualBackupPrimary === 'string' ? j.manualBackupPrimary : '';
+    s.manualBackupNode = typeof j.manualBackupNode === 'string' ? j.manualBackupNode : '';
     s.preferredNodeNamesBySubscription = typeof j.preferredNodeNamesBySubscription === 'string'
       ? j.preferredNodeNamesBySubscription : '';
     s.autoUpdateSubscription = typeof j.autoUpdateSubscription === 'boolean' ? j.autoUpdateSubscription : true;

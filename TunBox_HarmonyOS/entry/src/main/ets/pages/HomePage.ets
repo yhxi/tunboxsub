@@ -8,6 +8,11 @@ import { formProvider } from '@kit.FormKit';
 import { FormRouteBinding, ROUTE_FORM_NAME } from '../commons/services/FormRouteBinding';
 import { ProxyChainActivation } from '../commons/services/ProxyChainActivation';
 import { RouteLogCapture } from '../commons/services/RouteLogCapture';
+import { ManualBackupPolicy } from '../commons/services/ManualBackupPolicy';
+import { ManualBackupRecovery } from '../commons/services/ManualBackupRecovery';
+import { ManualBackupDialog } from '../components/ManualBackupDialog';
+import { ConnectionTimeline } from '../commons/services/ConnectionTimeline';
+import { ConnectionTimelineDialog } from '../components/ConnectionTimelineDialog';
 /**
  * HomePage —— TunBox 主页（严格对齐《TunBox-UI重构笔记》§3.1 首页）
  * 布局：TopNavBar(TunBox + 主题按钮；备份入口已迁到设置页) → 天体轨域启动按钮(CelestialPowerOrb 320/280/200，
@@ -47,6 +52,7 @@ const TAG = 'HomePage';
 const EXIT_RECHECK_DELAYS_MS: number[] = [1200, 3000, 7500, 15000, 30000, 60000, 60000, 60000, 60000];
 const EXIT_RECHECK_AGE_MS = 60000;
 const EXIT_WARNING_FAILURES = 2;
+const BACKUP_MONITOR_INTERVAL_MS = 60000;
 
 @Component
 export struct HomePage {
@@ -93,6 +99,16 @@ export struct HomePage {
   @State private repairingConnection: boolean = false;
   @State publicIpError: string = '';
   @State private exitProbeFailures: number = 0;
+  @State private backupLabel: string = '';
+  @State private canRestorePrimary: boolean = false;
+  @State private backupBusy: boolean = false;
+  private backupTimer: number = -1;
+  private backupAttemptAt: number = 0;
+  private backupDialogLoading: boolean = false;
+  private backupSwitchedAutomatically: boolean = false;
+  private backupDialog?: CustomDialogController;
+  private timelineDialog?: CustomDialogController;
+  private exitWarningRecorded: boolean = false;
   /**
    * 公网 IP 查询代次（2026-10-19 稳定性）。
    * 每次 refreshPublicIp 自增；回调只在「自己仍是最新一次」时写 UI。
@@ -239,6 +255,9 @@ export struct HomePage {
   aboutToDisappear(): void {
     this.invalidatePublicIpQueries();
     this.pageMounted = false;
+    this.stopBackupMonitor();
+    this.backupDialog?.close();
+    this.timelineDialog?.close();
     this.pageReady = false;
     this.stopNodeReadinessWatch();
     if (this.pendingConnectAfterNodes) {
@@ -714,6 +733,7 @@ export struct HomePage {
     this.currentNodeName = this.orchestrator.getCurrentNodeName();
     this.activeProxyChainEntry = this.orchestrator.activeProxyChainEntry(this.currentNodeName);
     this.connectedExit = this.orchestrator.connectedExitLabel(this.currentNodeName);
+    this.syncBackupMonitor();
     this.refreshSelectionContext(settings);
   }
 
@@ -830,6 +850,158 @@ export struct HomePage {
     }
   }
 
+  private stopBackupMonitor(): void {
+    if (this.backupTimer >= 0) {
+      clearInterval(this.backupTimer);
+      this.backupTimer = -1;
+    }
+  }
+
+  private syncBackupMonitor(): void {
+    const settings = SettingsService.peek();
+    const profile = ProfileRepository.currentId();
+    const node = this.orchestrator.getCurrentConnectionTarget()?.nodeName ?? '';
+    if (settings === null) {
+      this.canRestorePrimary = false;
+      this.backupLabel = '';
+      this.stopBackupMonitor();
+      return;
+    }
+    const sameProfile = settings.manualBackupProfileId === profile
+      && settings.manualBackupNode.length > 0 && settings.autoSelectMode === AutoSelectModes.MANUAL;
+    this.canRestorePrimary = sameProfile && this.isConnected && this.orchestrator.appliedProfile() === profile
+      && settings.manualBackupNode === node;
+    if (!this.canRestorePrimary) { this.backupSwitchedAutomatically = false; }
+    this.backupLabel = this.canRestorePrimary
+      ? (this.backupSwitchedAutomatically ? '主节点探测失败 · 已切备用' : '备用节点正在使用')
+        + ' · 主节点 ' + settings.manualBackupPrimary
+      : sameProfile ? '主节点 ' + settings.manualBackupPrimary + ' · 备用 ' + settings.manualBackupNode : '';
+    if (!this.pageMounted || !this.isConnected
+      || !ManualBackupPolicy.configured(settings, profile, node)) {
+      this.stopBackupMonitor();
+    } else if (this.backupTimer < 0) {
+      this.backupTimer = setInterval((): void => {
+        if (!this.backupBusy && this.ipRecoverTimer < 0) { this.recheckExit('manual-backup-monitor'); }
+      }, BACKUP_MONITOR_INTERVAL_MS);
+    }
+  }
+
+  private async chooseBackup(): Promise<void> {
+    const settings = SettingsService.peek();
+    const profile = ProfileRepository.currentId();
+    if (settings === null || settings.autoSelectMode !== AutoSelectModes.MANUAL) { return; }
+    const saved = settings.manualBackupProfileId === profile ? settings.manualBackupNode : '';
+    const active = this.orchestrator.getCurrentConnectionTarget()?.nodeName ?? '';
+    const primary = this.canRestorePrimary ? settings.manualBackupPrimary : active;
+    const eligible = this.isConnected && this.orchestrator.appliedProfile() === profile
+      && this.orchestrator.activeProxyChainKey().length === 0 && this.proxyMode !== 'direct' && primary.length > 0;
+    if (!eligible && saved.length === 0) {
+      promptAction.showToast({ message: '先连接手动选择的主节点，再设置备用节点' });
+      return;
+    }
+    let choices: string[] = [];
+    if (eligible) {
+      if (this.backupDialogLoading) { return; }
+      this.backupDialogLoading = true;
+      const target = this.orchestrator.getCurrentConnectionTarget();
+      try {
+        const snapshot = await SettingsService.loadSnapshot();
+        const api = await this.orchestrator.activeTunnelLatencyApi(snapshot);
+        const group = target === null || api === null ? null : await api.readKernelSelection(target.groupName);
+        if (!this.pageMounted || this.pendingStop || !this.isConnected
+          || profile !== ProfileRepository.currentId() || this.orchestrator.getCurrentConnectionTarget()?.nodeName !== active) { return; }
+        if (group !== null) {
+          choices = ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary)
+            .filter((node: ProxyNode): boolean => group.leafMembers.includes(node.name))
+            .map((node: ProxyNode): string => node.name);
+        }
+      } catch (_error) {
+        if (!this.pageMounted) { return; }
+        promptAction.showToast({ message: '读取当前策略组失败，请重试' });
+        return;
+      } finally {
+        this.backupDialogLoading = false;
+      }
+    }
+    this.backupDialog = new CustomDialogController({
+      builder: ManualBackupDialog({ primary: primary || settings.manualBackupPrimary, choices: choices, saved: saved,
+        onSave: (name: string): void => { this.saveBackupPair(profile, primary, name); } })
+    });
+    this.backupDialog.open();
+  }
+
+  private async saveBackupPair(profile: string, primary: string, backup: string): Promise<void> {
+    if (!this.pageMounted || profile !== ProfileRepository.currentId() || this.backupBusy) { return; }
+    const active = this.orchestrator.getCurrentConnectionTarget()?.nodeName ?? '';
+    if (backup.length > 0 && (!this.isConnected || this.pendingStop || this.orchestrator.appliedProfile() !== profile
+      || (active !== primary && !this.canRestorePrimary)
+      || !ManualBackupPolicy.candidates(this.subs.nodesOf(profile), profile, primary)
+        .some((node: ProxyNode): boolean => node.name === backup))) {
+      promptAction.showToast({ message: '当前线路已变化，请重新设置主备节点' });
+      return;
+    }
+    try {
+      await SettingsService.patchSettings((settings: AppSettings): void => {
+        if (profile !== ProfileRepository.currentId() || settings.autoSelectMode !== AutoSelectModes.MANUAL) {
+          throw new Error('Selection changed');
+        }
+        settings.manualBackupProfileId = backup.length > 0 ? profile : '';
+        settings.manualBackupPrimary = backup.length > 0 ? primary : '';
+        settings.manualBackupNode = backup;
+      });
+      this.backupAttemptAt = 0;
+      this.syncBackupMonitor();
+      if (backup.length > 0) { this.recheckExit('manual-backup-configured'); }
+    } catch (_error) {
+      promptAction.showToast({ message: '主备设置未保存，请重试' });
+    }
+  }
+
+  private async tryBackup(restorePrimary: boolean): Promise<void> {
+    if (this.backupBusy || !this.pageMounted || this.pendingStop || !this.isConnected) { return; }
+    const settings = SettingsService.peek();
+    if (settings === null) { return; }
+    const active = this.orchestrator.getCurrentConnectionTarget()?.nodeName ?? '';
+    if (restorePrimary ? !this.canRestorePrimary : !ManualBackupPolicy.configured(settings,
+      ProfileRepository.currentId(), active)) { return; }
+    if (!restorePrimary && Date.now() - this.backupAttemptAt < BACKUP_MONITOR_INTERVAL_MS) { return; }
+    this.backupAttemptAt = Date.now();
+    this.backupBusy = true;
+    const isCurrent = (): boolean => this.pageMounted && !this.pendingStop
+      && (restorePrimary || this.exitProbeFailures >= EXIT_WARNING_FAILURES
+        || this.orchestrator.getCurrentConnectionTarget()?.nodeName === settings.manualBackupNode);
+    try {
+      if (await ManualBackupRecovery.switchNode(this.orchestrator, this.subs, settings, restorePrimary, isCurrent)) {
+        this.backupSwitchedAutomatically = !restorePrimary;
+        ConnectionTimeline.record(restorePrimary ? 'primary-restored' : 'backup-active');
+        this.refreshDisplayNode();
+        if (this.pageMounted && this.isConnected && !this.pendingStop) { this.recheckExit('manual-backup-switched'); }
+      } else if (restorePrimary) {
+        promptAction.showToast({ message: '暂未确认主节点可用，保持当前线路' });
+      }
+    } catch (_error) {
+      ConnectionTimeline.record('backup-switch-failed');
+      promptAction.showToast({ message: '主备切换未完成，请检查当前线路' });
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  private showConnectionTimeline(): void {
+    this.timelineDialog = new CustomDialogController({
+      builder: ConnectionTimelineDialog({ state: String(this.orchestrator.state) })
+    });
+    this.timelineDialog.open();
+  }
+
+  private noteExitFailure(): void {
+    this.exitProbeFailures++;
+    if (this.exitProbeFailures >= EXIT_WARNING_FAILURES && !this.exitWarningRecorded) {
+      this.exitWarningRecorded = true;
+      ConnectionTimeline.record('exit-failed');
+    }
+  }
+
   private connectionOverview(): string {
     if (this.connectionIssue.length > 0) { return '连接异常 · ' + this.connectionIssue; }
     if (this.exitProbeFailures >= EXIT_WARNING_FAILURES) { return 'VPN 已建立 · 出口验证连续失败'; }
@@ -893,7 +1065,7 @@ export struct HomePage {
       const current = (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state;
       if (state === ConnState.CONNECTED && !await this.orchestrator.ensureExitQueryRoute()) {
         if (current() && this.publicIp.length === 0) { this.publicIpError = '出口查询通道暂未就绪'; }
-        if (current()) { this.exitProbeFailures++; }
+        if (current()) { this.noteExitFailure(); }
         return;
       }
       if (!current()) { return; }
@@ -906,10 +1078,14 @@ export struct HomePage {
       if (info.ip.length > 0) {
         this.publicIp = info.ip;
         this.exitProbeFailures = 0;
+        if (state === ConnState.CONNECTED && this.exitWarningRecorded) {
+          ConnectionTimeline.record('exit-recovered');
+          this.exitWarningRecorded = false;
+        }
         this.exitVerifiedAt = state === ConnState.CONNECTED ? Date.now() : 0;
         this.publicIpError = '';
       } else {
-        if (state === ConnState.CONNECTED) { this.exitProbeFailures++; }
+        if (state === ConnState.CONNECTED) { this.noteExitFailure(); }
         // 保留上一次成功的值；只有从来没有成功过才显示失败文案。
         if (this.publicIp.length === 0) {
           // 已连接却连「主端点 + 备用端点」都拿不到 IP —— 这不是显示问题，
@@ -924,7 +1100,7 @@ export struct HomePage {
     } catch (e) {
       if (this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state) {
         AppLogger.warn('HomePage', `refreshPublicIp(${trigger}) threw: ${AppLogger.errText(e)}`);
-        if (state === ConnState.CONNECTED) { this.exitProbeFailures++; }
+        if (state === ConnState.CONNECTED) { this.noteExitFailure(); }
         if (this.publicIp.length === 0) {
           this.publicIpError = this.isConnected
             ? '出口 IP 暂未查到'
@@ -934,6 +1110,7 @@ export struct HomePage {
     } finally {
       if (seq === this.ipQuerySeq) {
         this.publicIpRefreshing = false;
+        if (this.exitProbeFailures >= EXIT_WARNING_FAILURES) { this.tryBackup(false); }
       }
     }
   }
@@ -1192,10 +1369,31 @@ export struct HomePage {
                     .onClick(() => { this.runFailureAction(); })
                 }
               }
-              Button('连接自检', { type: ButtonType.Normal })
-                .fontSize(13).height(40).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
-                .backgroundColor(Color.Transparent)
-                .onClick((): void => { this.inspectConnection(); })
+              Row({ space: 8 }) {
+                Button('连接自检', { type: ButtonType.Normal })
+                  .fontSize(13).height(40).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+                  .backgroundColor(Color.Transparent)
+                  .onClick((): void => { this.inspectConnection(); })
+                Button('故障时间线', { type: ButtonType.Normal })
+                  .fontSize(13).height(40).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+                  .backgroundColor(Color.Transparent)
+                  .onClick((): void => { this.showConnectionTimeline(); })
+              }
+              if (this.autoSelectMode === AutoSelectModes.MANUAL) {
+                Row({ space: 8 }) {
+                  Button(this.backupLabel.length > 0 ? '主备设置' : '设置备用节点')
+                    .fontSize(12).height(36).enabled(!this.backupBusy)
+                    .onClick((): void => { this.chooseBackup(); })
+                  if (this.canRestorePrimary) {
+                    Button(this.backupBusy ? '验证主节点…' : '切回主节点').fontSize(12).height(36)
+                      .enabled(!this.backupBusy).onClick((): void => { this.tryBackup(true); })
+                  }
+                }
+                if (this.backupLabel.length > 0) {
+                  Text(this.backupLabel).fontSize(12).width('100%').textAlign(TextAlign.Center)
+                    .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+                }
+              }
               Divider().color(TunBoxColors.cardBorder(this.themeRevision)).width('100%')
               Row({ space: 8 }) {
                 Text(this.isConnected
