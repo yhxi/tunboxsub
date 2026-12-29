@@ -4,9 +4,14 @@ import { TailscaleRouting } from '../commons/config/TailscaleRouting';
 import { AppSettings } from '../commons/models/AppSettings';
 import { ConnState, ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SettingsService } from '../commons/services/SettingsService';
-import { TailscaleDevice, TailscaleSession } from '../commons/services/TailscaleSession';
+import { TailscaleDevice } from '../commons/services/TailscaleBackend';
+import { TailscaleSession } from '../commons/services/TailscaleSession';
 import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
+
+const STATUS_POLL_MS = 12000;
+const STARTUP_POLL_MS = 2000;
+const STARTUP_POLLS = 6;
 
 @Entry
 @Component
@@ -33,6 +38,8 @@ struct TailscalePage {
   @State private devicesExpanded: boolean = false;
   private shown: boolean = false;
   private statusTimer: number = -1;
+  private statusViewRevision: number = 0;
+  private startupPolls: number = 0;
   private configStamp: number = -1;
   private lastVerifiedAt: number = 0;
   private loginAt: number = 0;
@@ -41,7 +48,9 @@ struct TailscalePage {
   @State private savedEnabled: boolean = false;
   @State private savedSuffix: string = '';
   private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
-  private readonly vpnListener: () => void = (): void => { this.syncVpn(); };
+  private readonly vpnListener: () => void = (): void => {
+    if (this.syncVpn()) { this.refreshStatus(); }
+  };
   private readonly session = new TailscaleSession((url: string): void => {
     if (this.visible) {
       this.verified = false;
@@ -61,20 +70,16 @@ struct TailscalePage {
 
   onPageShow(): void {
     this.shown = true;
+    this.startupPolls = 0;
     this.orchestrator.addListener(this.vpnListener);
-    if (this.statusTimer < 0) {
-      this.statusTimer = setInterval((): void => { this.refreshStatus(); }, 12000);
-    }
     this.refreshStatus();
   }
 
   onPageHide(): void {
     this.shown = false;
+    this.statusViewRevision++;
     this.orchestrator.removeListener(this.vpnListener);
-    if (this.statusTimer >= 0) {
-      clearInterval(this.statusTimer);
-      this.statusTimer = -1;
-    }
+    this.clearStatusTimer();
   }
 
   aboutToDisappear(): void {
@@ -97,15 +102,40 @@ struct TailscalePage {
     }
   }
 
-  private syncVpn(): void {
+  private syncVpn(): boolean {
     this.vpnConnected = this.orchestrator.state === ConnState.CONNECTED;
     this.ruleMode = this.orchestrator.currentProxyMode() === 'rule';
     const config = this.vpnConnected && this.ruleMode ? this.orchestrator.kernelConfigSeq() : -1;
     if (config !== this.configStamp) {
       this.configStamp = config;
+      this.startupPolls = 0;
+      this.clearStatusTimer();
       this.resetVerification();
       this.session.close();
+      return true;
     }
+    return false;
+  }
+
+  private clearStatusTimer(): void {
+    if (this.statusTimer >= 0) {
+      clearTimeout(this.statusTimer);
+      this.statusTimer = -1;
+    }
+  }
+
+  private canRefreshStatus(): boolean {
+    return this.visible && this.shown && !this.busy && this.savedEnabled
+      && !this.pendingApply && this.vpnConnected && this.ruleMode;
+  }
+
+  private scheduleStatus(delay: number): void {
+    this.clearStatusTimer();
+    if (!this.canRefreshStatus()) { return; }
+    this.statusTimer = setTimeout((): void => {
+      this.statusTimer = -1;
+      this.refreshStatus();
+    }, delay);
   }
 
   private resetVerification(): void {
@@ -136,14 +166,17 @@ struct TailscalePage {
 
   private async refreshStatus(): Promise<void> {
     this.syncVpn();
-    if (!this.shown || this.busy || this.checkingStatus || !this.savedEnabled
-      || this.pendingApply || !this.vpnConnected || !this.ruleMode) { return; }
+    if (!this.canRefreshStatus() || this.checkingStatus) { return; }
+    this.clearStatusTimer();
     this.checkingStatus = true;
     const config = this.configStamp;
+    const view = this.statusViewRevision;
+    const current = (): boolean => this.visible && this.shown && config === this.configStamp
+      && view === this.statusViewRevision;
     try {
       const observation = await this.session.observe(this.savedSuffix, this.verifiedHost,
         (getContext(this) as common.UIAbilityContext).cacheDir);
-      if (!this.visible || !this.shown || config !== this.configStamp) { return; }
+      if (!current()) { return; }
       this.deviceLoadFailed = observation.backend === null;
       if (observation.backend !== null) {
         const backend = observation.backend;
@@ -173,12 +206,23 @@ struct TailscalePage {
         this.recordVerification(observation.verifiedHost, observation.detail, observation.observedAt);
       }
     } catch (_error) {
-      if (this.visible && this.shown && config === this.configStamp) {
+      if (current()) {
         this.deviceLoadFailed = true;
         this.devicesStale = this.backendState === 'running';
       }
     } finally {
       this.checkingStatus = false;
+      if (this.canRefreshStatus()) {
+        if (!current()) {
+          this.scheduleStatus(0);
+        } else if ((this.backendState.length === 0 || this.backendState === 'connecting' || this.deviceLoadFailed)
+          && this.startupPolls < STARTUP_POLLS) {
+          this.startupPolls++;
+          this.scheduleStatus(STARTUP_POLL_MS);
+        } else {
+          this.scheduleStatus(STATUS_POLL_MS);
+        }
+      }
     }
   }
 
@@ -238,7 +282,7 @@ struct TailscalePage {
       const restarted = await this.orchestrator.restartIfConnected('tailscale-settings');
       this.pendingApply = expected && !restarted;
       this.message = this.pendingApply ? '已保存。VPN 恢复未确认，请重试应用或从首页重新连接。'
-        : restarted ? (enabled ? '已应用。可检查 Tailscale 连接。' : '已停用 Tailscale。')
+        : restarted ? (enabled ? '已应用。Tailscale 将自动接入。' : '已停用 Tailscale。')
         : '已保存。TunboxSub 下次连接时生效。';
     } catch (_error) {
       this.message = '应用未确认，请重试。';
@@ -300,7 +344,7 @@ struct TailscalePage {
     if (!this.vpnConnected) { return '连接 TunboxSub VPN 后查看设备。'; }
     if (!this.ruleMode) { return '切换到规则模式后查看设备。'; }
     if (this.pendingApply) { return '应用设置后查看设备。'; }
-    if (this.deviceLoadFailed) { return '暂时无法读取设备列表，可点「重新检查」重试。'; }
+    if (this.deviceLoadFailed) { return '暂时无法读取设备列表，稍后会自动重试。'; }
     if (this.backendState === 'needs-login') { return '完成 Tailscale 授权后自动显示设备。'; }
     if (this.backendState === 'needs-approval') { return '设备获管理员批准后自动显示列表。'; }
     if (this.backendState === 'running') { return '当前没有可见的其他设备。'; }
@@ -366,7 +410,7 @@ struct TailscalePage {
                 .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                 .onChange((value: boolean): void => { this.tailscaleOn = value; })
             }.width('100%')
-            Text('在规则模式下，Tailscale IP 和指定的私网域名走 Tailscale，其余访问继续走现有分流。')
+            Text('保存后，规则模式下开启 VPN 时会自动连接 Tailscale。其余流量继续走现有分流。')
               .fontSize(13).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             Text('MagicDNS 后缀').fontSize(13).fontWeight(FontWeight.Medium).width('100%')
               .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))

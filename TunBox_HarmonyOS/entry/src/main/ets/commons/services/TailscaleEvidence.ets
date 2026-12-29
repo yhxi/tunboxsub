@@ -3,6 +3,9 @@ import { TAILSCALE_OUTBOUND, TailscaleRouting } from '../config/TailscaleRouting
 import { CoreLogLine, CoreLogStream } from './CoreLogStream';
 import { privateFs } from './PrivateFileStore';
 import { parseRouteLog } from './RouteLogRecord';
+import { TailscaleBackend, TailscaleBackendStatus } from './TailscaleBackend';
+
+const START_RETRY_MS = 15000;
 
 export class TailscaleEvidenceRecord {
   at: number = 0;
@@ -16,6 +19,10 @@ export class TailscaleEvidence {
   private secret: string = '';
   private connected: boolean = false;
   private lastWrite: number = 0;
+  private generation: number = 0;
+  private startingBackend: boolean = false;
+  private backendStarted: boolean = false;
+  private nextStartAt: number = 0;
   private readonly stream: CoreLogStream = new CoreLogStream((line: CoreLogLine): void => {
     if (TailscaleRouting.loginUrl(line.text).length > 0) {
       this.publish(false);
@@ -72,9 +79,29 @@ export class TailscaleEvidence {
     if (this.port > 0 && phase !== 'open' && phase !== 'connecting') {
       this.stream.connect(this.port, this.secret, 'info');
     }
+    this.startBackend();
+  }
+
+  private startBackend(): void {
+    if (this.port === 0 || this.backendStarted || this.startingBackend || Date.now() < this.nextStartAt) { return; }
+    this.startingBackend = true;
+    const generation = this.generation;
+    // The authenticated status request starts the lazy outbound without dialing another Tailnet device.
+    TailscaleBackend.read(this.port, this.secret).then((status: TailscaleBackendStatus | null): void => {
+      if (generation === this.generation && status !== null) { this.backendStarted = true; }
+    }).finally((): void => {
+      if (generation === this.generation) {
+        this.startingBackend = false;
+        this.nextStartAt = Date.now() + START_RETRY_MS;
+      }
+    });
   }
 
   stop(): void {
+    this.generation++;
+    this.startingBackend = false;
+    this.backendStarted = false;
+    this.nextStartAt = 0;
     this.stream.close();
     if (this.port > 0) { this.publish(false); }
     this.port = 0;
