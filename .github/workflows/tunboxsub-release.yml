@@ -28,6 +28,9 @@ on:
         description: Size of that HAP in bytes
         required: true
         type: number
+      hap_size:
+        description: Size of that HAP in MB and MiB, formatted by the local release gate
+        type: string
       previous_tag:
         description: Expected latest tag before publishing a draft
         type: string
@@ -39,6 +42,15 @@ on:
 permissions:
   contents: read
 
+env:
+  HAP_FOOTER: |-
+    ### 安装包校验信息
+
+    - 版本号 `v${{ inputs.version }}`
+    - 安装包大小 ${{ inputs.hap_size }}
+    - 构建编号 `${{ inputs.build_id }}`
+    - SHA-256 `${{ inputs.sha256 }}`
+
 concurrency:
   group: tunboxsub-release
   cancel-in-progress: false
@@ -46,7 +58,7 @@ concurrency:
 jobs:
   publish:
     if: >-
-      inputs.publish && inputs.previous_tag != '' &&
+      inputs.publish && inputs.previous_tag != '' && inputs.hap_size != '' &&
       github.repository == 'yhxi/tunboxsub' && github.ref == 'refs/heads/main' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
@@ -92,7 +104,7 @@ jobs:
           route: GET /repos/yhxi/tunboxsub/releases/latest
         env: *auth
 
-      - name: Publish only the matching draft
+      - name: Publish the matching draft with the HAP verification details
         id: promote
         if: >-
           steps.previous.outcome == 'success' && fromJSON(steps.release.outputs.data).draft &&
@@ -105,6 +117,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_DRAFT: 'false'
           INPUT_MAKE_LATEST: '"true"'
+          INPUT_BODY: >-
+            ${{ toJSON(format('{0}{1}{2}', fromJSON(steps.release.outputs.data).body,
+              fromJSON('"\n\n"'), env.HAP_FOOTER)) }}
 
   verify:
     needs: publish
@@ -131,6 +146,14 @@ jobs:
         with:
           expected: 'true'
           actual: *matches
+
+      - name: Confirm the verification details appear at the end of the published notes
+        if: inputs.publish
+        uses: nick-fields/assert-action@0efd6166067d9c59d89c710fab4f79fb066f8985
+        with:
+          comparison: endsWith
+          expected: ${{ env.HAP_FOOTER }}
+          actual: ${{ fromJSON(steps.release.outputs.data).body }}
 
       - name: Read the published tag
         id: tag
