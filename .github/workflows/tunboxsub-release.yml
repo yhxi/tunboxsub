@@ -1,0 +1,146 @@
+name: TunboxSub Release
+run-name: ${{ inputs.publish && 'Publish' || 'Verify' }} TunboxSub v${{ inputs.version }} · ${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the v prefix
+        required: true
+        type: string
+      release_id:
+        description: GitHub release ID
+        required: true
+        type: number
+      commit:
+        description: Audited release branch commit SHA
+        required: true
+        type: string
+      build_id:
+        description: Build ID checked in the HAP and release notes
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the locally verified unsigned HAP
+        required: true
+        type: string
+      bytes:
+        description: Size of that HAP in bytes
+        required: true
+        type: number
+      previous_tag:
+        description: Expected latest tag before publishing a draft
+        type: string
+      publish:
+        description: Publish the verified draft from the local release gate
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tunboxsub-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      inputs.publish && inputs.previous_tag != '' &&
+      github.repository == 'yhxi/tunboxsub' && github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      promoted: ${{ steps.promote.outcome }}
+    steps:
+      - &source
+        name: Check the release branch
+        id: source
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae # v3.0.0
+        with:
+          route: GET /repos/yhxi/tunboxsub/git/ref/heads/codex/tunboxsub-v${{ inputs.version }}
+        env: &auth
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Read the uploaded draft
+        id: release
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae
+        with:
+          route: GET /repos/yhxi/tunboxsub/releases/${{ inputs.release_id }}
+        env: *auth
+
+      # Apply the same checks to the draft and the public latest release.
+      - name: Check the previous latest release after validating the draft
+        id: previous
+        if: &matches >-
+          ${{ fromJSON(steps.source.outputs.data).object.sha == inputs.commit &&
+              fromJSON(steps.release.outputs.data).id == inputs.release_id &&
+              fromJSON(steps.release.outputs.data).tag_name == format('v{0}', inputs.version) &&
+              fromJSON(steps.release.outputs.data).target_commitish == inputs.commit &&
+              !fromJSON(steps.release.outputs.data).prerelease &&
+              inputs.build_id != '' && contains(fromJSON(steps.release.outputs.data).body, inputs.build_id) &&
+              !fromJSON(steps.release.outputs.data).assets[1] &&
+              fromJSON(steps.release.outputs.data).assets[0].name == format('TunboxSub-{0}-unsigned.hap', inputs.version) &&
+              fromJSON(steps.release.outputs.data).assets[0].state == 'uploaded' &&
+              fromJSON(steps.release.outputs.data).assets[0].size == inputs.bytes &&
+              fromJSON(steps.release.outputs.data).assets[0].digest == format('sha256:{0}', inputs.sha256) }}
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae
+        with: &latest
+          route: GET /repos/yhxi/tunboxsub/releases/latest
+        env: *auth
+
+      - name: Publish only the matching draft
+        id: promote
+        if: >-
+          steps.previous.outcome == 'success' && fromJSON(steps.release.outputs.data).draft &&
+          fromJSON(steps.previous.outputs.data).tag_name == inputs.previous_tag &&
+          fromJSON(steps.previous.outputs.data).id != inputs.release_id
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae
+        with:
+          route: PATCH /repos/yhxi/tunboxsub/releases/${{ inputs.release_id }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_DRAFT: 'false'
+          INPUT_MAKE_LATEST: '"true"'
+
+  verify:
+    needs: publish
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject a skipped publication
+        if: inputs.publish
+        uses: nick-fields/assert-action@0efd6166067d9c59d89c710fab4f79fb066f8985 # v4.0.1
+        with:
+          expected: success
+          actual: ${{ needs.publish.outputs.promoted || 'skipped' }}
+
+      - *source
+      - name: Read the public latest release
+        id: release
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae
+        with: *latest
+        env: *auth
+
+      - name: Check release, commit, build ID and sole unsigned HAP
+        uses: nick-fields/assert-action@0efd6166067d9c59d89c710fab4f79fb066f8985
+        with:
+          expected: 'true'
+          actual: *matches
+
+      - name: Read the published tag
+        id: tag
+        uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae
+        with:
+          route: GET /repos/yhxi/tunboxsub/git/ref/tags/v${{ inputs.version }}
+        env: *auth
+
+      - name: Confirm the tag points at the audited commit
+        uses: nick-fields/assert-action@0efd6166067d9c59d89c710fab4f79fb066f8985
+        with:
+          expected: ${{ inputs.commit }}
+          actual: ${{ fromJSON(steps.tag.outputs.data).object.sha }}
