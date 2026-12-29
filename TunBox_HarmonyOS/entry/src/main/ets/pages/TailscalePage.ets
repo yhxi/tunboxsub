@@ -19,6 +19,7 @@ struct TailscalePage {
   @StorageLink('theme_revision') private themeRevision: number = 0;
   @State private tailscaleOn: boolean = false;
   @State private suffix: string = '';
+  @State private subnetRoutes: string = '';
   @State private host: string = '';
   @State private login: string = '';
   @State private message: string = '';
@@ -47,6 +48,7 @@ struct TailscalePage {
   private visible: boolean = false;
   @State private savedEnabled: boolean = false;
   @State private savedSuffix: string = '';
+  @State private savedSubnetRoutes: string = '';
   private readonly orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
   private readonly vpnListener: () => void = (): void => {
     if (this.syncVpn()) { this.refreshStatus(); }
@@ -95,6 +97,7 @@ struct TailscalePage {
       const current = await SettingsService.load();
       this.savedEnabled = this.tailscaleOn = current.tailscaleEnabled;
       this.savedSuffix = this.suffix = current.tailscaleSuffix;
+      this.savedSubnetRoutes = this.subnetRoutes = current.tailscaleSubnetRoutes;
       this.available = true;
       this.refreshStatus();
     } catch (_error) {
@@ -254,7 +257,8 @@ struct TailscalePage {
   }
 
   private dirty(): boolean {
-    return this.tailscaleOn !== this.savedEnabled || TailscaleRouting.normalizeSuffix(this.suffix) !== this.savedSuffix;
+    return this.tailscaleOn !== this.savedEnabled || TailscaleRouting.normalizeSuffix(this.suffix) !== this.savedSuffix
+      || this.subnetRoutes.trim() !== this.savedSubnetRoutes;
   }
 
   private async apply(retry: boolean = false): Promise<void> {
@@ -264,6 +268,12 @@ struct TailscalePage {
       this.message = '请输入 Tailnet 的 DNS 后缀，例如 tail12345.ts.net。';
       return;
     }
+    const routes = TailscaleRouting.parseSubnetRoutes(this.subnetRoutes);
+    if (routes === null) {
+      this.message = '请输入有效的私有 IPv4 网段（CIDR），例如 192.168.1.0/24，可用逗号分隔。';
+      return;
+    }
+    const subnetRoutes = routes.join(', ');
     this.busy = true;
     this.message = '正在应用 Tailscale 设置…';
     this.resetVerification();
@@ -274,10 +284,12 @@ struct TailscalePage {
       await SettingsService.patchSettings((settings: AppSettings): void => {
         settings.tailscaleEnabled = enabled;
         settings.tailscaleSuffix = suffix;
+        settings.tailscaleSubnetRoutes = subnetRoutes;
       });
       await SettingsService.flushNow();
       this.savedEnabled = enabled;
       this.savedSuffix = this.suffix = suffix;
+      this.savedSubnetRoutes = this.subnetRoutes = subnetRoutes;
       this.pendingApply = expected;
       const restarted = await this.orchestrator.restartIfConnected('tailscale-settings');
       this.pendingApply = expected && !restarted;
@@ -419,6 +431,14 @@ struct TailscalePage {
               .accessibilityText('Tailnet 的 MagicDNS 后缀')
               .onChange((value: string): void => { this.suffix = value; })
             Text('在 Tailscale 管理后台的 DNS 页可查到此后缀。访问设备时使用完整域名。')
+              .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            Text('子网路由（可选）').fontSize(13).fontWeight(FontWeight.Medium).width('100%')
+              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            TextInput({ text: this.subnetRoutes, placeholder: '例如 192.168.1.0/24' })
+              .maxLength(1024).height(44).width('100%').enabled(this.available && !this.busy)
+              .accessibilityText('Tailscale 子网路由')
+              .onChange((value: string): void => { this.subnetRoutes = value; })
+            Text('填写已在 Tailscale 管理后台批准的家庭网段，多项用逗号分隔。留空则不接管局域网。')
               .fontSize(12).width('100%').fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             Button(this.pendingApply && !this.dirty() ? '重试应用' : '应用设置')
               .width('100%').height(44).enabled(this.available && !this.busy && (this.dirty() || this.pendingApply))

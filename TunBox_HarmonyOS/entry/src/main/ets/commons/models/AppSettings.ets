@@ -268,6 +268,7 @@ export class AppSettingsJson {
   dnsOverrideEnabled: boolean = true;
   tailscaleEnabled: boolean = false;
   tailscaleSuffix: string = '';
+  tailscaleSubnetRoutes: string = '';
   /**
    * 订阅配额提醒（流量不足/即将到期发系统通知）。默认开启。
    * 阈值常量见 SubscriptionQuotaService：流量剩 <10% 或 3 天内到期。
@@ -462,6 +463,7 @@ export class AppSettings {
   dnsOverrideEnabled: boolean = true;
   tailscaleEnabled: boolean = false;
   tailscaleSuffix: string = '';
+  tailscaleSubnetRoutes: string = '';
   /** 订阅配额提醒开关（默认 true；阈值见 SubscriptionQuotaService） */
   quotaNotifyEnabled: boolean = true;
   /** geo 资产下载源偏好：auto/jsdelivr/ghproxy/github（非法回落 auto） */
@@ -535,6 +537,7 @@ export class AppSettings {
     j.dnsOverrideEnabled = this.dnsOverrideEnabled;
     j.tailscaleEnabled = this.tailscaleEnabled;
     j.tailscaleSuffix = this.tailscaleSuffix;
+    j.tailscaleSubnetRoutes = this.tailscaleSubnetRoutes;
     j.quotaNotifyEnabled = this.quotaNotifyEnabled;
     j.assetSource = this.assetSource;
     j.quotaAlertMarks = this.quotaAlertMarks;
@@ -859,6 +862,8 @@ export class AppSettings {
     s.dnsOverrideEnabled = j.dnsOverrideEnabled === false ? false : true;
     s.tailscaleEnabled = j.tailscaleEnabled === true;
     s.tailscaleSuffix = typeof j.tailscaleSuffix === 'string' ? j.tailscaleSuffix.slice(0, 80) : '';
+    s.tailscaleSubnetRoutes = typeof j.tailscaleSubnetRoutes === 'string' && j.tailscaleSubnetRoutes.length <= 1024
+      ? j.tailscaleSubnetRoutes : '';
     // 2026-10-23 用户口径：配额提醒恒开（设置页已去掉这个开关，默认就是开）。
     // 旧配置里存过 false 的也一律置 true —— 否则升级后「开关没了却也不提醒」，
     // 等于悄悄把功能弄丢。

@@ -627,7 +627,7 @@ export class RuntimeConfigBuilder {
     const selectionYaml = finalYaml;
     if (tunEnabled && profile.settings.tailscaleEnabled && profile.tailscaleStateDir.length > 0) {
       finalYaml = await TailscaleRouting.append(finalYaml, profile.tailscaleStateDir,
-        TailscaleRouting.normalizeSuffix(profile.settings.tailscaleSuffix), ipv6Enabled);
+        TailscaleRouting.normalizeSuffix(profile.settings.tailscaleSuffix), ipv6Enabled, profile.settings.tailscaleSubnetRoutes);
     }
     const result = new RuntimeConfigResult();
     result.yaml = finalYaml;

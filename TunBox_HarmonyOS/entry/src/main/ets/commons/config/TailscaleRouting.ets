@@ -11,6 +11,28 @@ export class TailscaleRouting {
     return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/.test(value);
   }
 
+  /** Explicit approved RFC1918 subnet CIDRs; never capture all LAN or public traffic by default. */
+  static parseSubnetRoutes(value: string): string[] | null {
+    if (value.trim().length === 0) { return []; }
+    if (value.length > 1024) { return null; }
+    const parts = value.trim().split(/[\s,;，；]+/).filter((part: string): boolean => part.length > 0);
+    if (parts.length === 0 || parts.length > 32) { return null; }
+    const routes: string[] = [];
+    for (const part of parts) {
+      const match = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\/(0|[1-9]\d?)$/.exec(part);
+      if (match === null) { return null; }
+      const a = Number(match[1]); const c = Number(match[2]);
+      const d = Number(match[3]); const e = Number(match[4]); const prefix = Number(match[5]);
+      if (a > 255 || c > 255 || d > 255 || e > 255 || prefix > 32) { return null; }
+      const privatePrefix = a === 10 ? 8 : (a === 172 && c >= 16 && c <= 31 ? 12 : (a === 192 && c === 168 ? 16 : 33));
+      if (prefix < privatePrefix) { return null; }
+      const ip = a * 16777216 + c * 65536 + d * 256 + e;
+      if (ip % Math.pow(2, 32 - prefix) !== 0) { return null; }
+      if (!routes.includes(part)) { routes.push(part); }
+    }
+    return routes;
+  }
+
   static loginUrl(message: string): string {
     // Only accept the official login origin, and only the reserved outbound's log messages.
     if (!message.startsWith('[Tailscale](' + TAILSCALE_OUTBOUND + ')')) { return ''; }
@@ -25,7 +47,7 @@ export class TailscaleRouting {
     return {} as Record<string, Object>;
   }
 
-  static apply(raw: Record<string, Object>, stateDir: string, suffix: string, ipv6: boolean): boolean {
+  static apply(raw: Record<string, Object>, stateDir: string, suffix: string, ipv6: boolean, subnetRoutes: string = ''): boolean {
     if (stateDir.length === 0) { return false; }
     const proxies = Array.isArray(raw['proxies']) ? raw['proxies'] as Object[] : [];
     const groups = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
@@ -40,6 +62,8 @@ export class TailscaleRouting {
     outbound['hostname'] = 'tunboxsub';
     outbound['state-dir'] = stateDir;
     outbound['udp'] = true;
+    const subnets = TailscaleRouting.parseSubnetRoutes(subnetRoutes) ?? [];
+    outbound['accept-routes'] = subnets.length > 0;
     raw['proxies'] = proxies.concat([outbound]);
     // Mihomo uses the filter before constructing health checks for an include-all group.
     // Keep the private outbound out of those automatically populated public groups.
@@ -54,6 +78,7 @@ export class TailscaleRouting {
       }
     }
     const localRules: string[] = ['IP-CIDR,100.64.0.0/10,' + TAILSCALE_OUTBOUND + ',no-resolve'];
+    for (const subnet of subnets) { localRules.push('IP-CIDR,' + subnet + ',' + TAILSCALE_OUTBOUND + ',no-resolve'); }
     if (ipv6) { localRules.push('IP-CIDR6,fd7a:115c:a1e0::/48,' + TAILSCALE_OUTBOUND + ',no-resolve'); }
 
     if (TailscaleRouting.validSuffix(suffix)) {
@@ -82,9 +107,9 @@ export class TailscaleRouting {
     return true;
   }
 
-  static async append(yaml: string, stateDir: string, suffix: string, ipv6: boolean): Promise<string> {
+  static async append(yaml: string, stateDir: string, suffix: string, ipv6: boolean, subnetRoutes: string = ''): Promise<string> {
     const raw = await coreBridge.decodeYaml(yaml);
-    if (raw === null || !TailscaleRouting.apply(raw, stateDir, suffix, ipv6)) { return yaml; }
+    if (raw === null || !TailscaleRouting.apply(raw, stateDir, suffix, ipv6, subnetRoutes)) { return yaml; }
     return JSON.stringify(raw);
   }
 }
